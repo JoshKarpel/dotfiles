@@ -392,6 +392,8 @@ anomalies() {
   default=$(gh_stdout repo view --json defaultBranchRef --jq .defaultBranchRef.name) || return 0
   found=$(
     runs_without_checks
+    # The (pattern) form keeps the parentheses balanced: macOS's bash 3.2 ends a $(...) at the
+    # first unbalanced ), so a bare `pass)` arm here is a syntax error there.
     case "$verdict" in
         (pass) slow_runs; behind_base ;;
         (fail) failing_on_default; flaky; slow_runs; behind_base ;;
