@@ -393,9 +393,9 @@ anomalies() {
   found=$(
     runs_without_checks
     case "$verdict" in
-      pass) slow_runs; behind_base ;;
-      fail) failing_on_default; flaky; slow_runs; behind_base ;;
-      timeout) queued_runs; slow_steps; slow_runs; behind_base ;;
+        (pass) slow_runs; behind_base ;;
+        (fail) failing_on_default; flaky; slow_runs; behind_base ;;
+        (timeout) queued_runs; slow_steps; slow_runs; behind_base ;;
     esac
   )
   [[ -n "$found" ]] || return 0
