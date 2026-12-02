@@ -37,7 +37,10 @@ tests can't run exits non-zero.
   substring that only the branch under test prints.
 - **Python hooks** check the env var in `main()` and run an embedded case matrix
   against a pure `(command, cwd, repo_root) -> …` function, so the tests need no git
-  or filesystem. See `claude-rm-scope-check`.
+  or filesystem. See `claude-rm-scope-check`. One that drives a CLI over time takes the
+  CLI runner and the clock as arguments, and its tests pass a fake of each, so a case
+  needing several polls runs without sleeping and without a stub on PATH: see
+  `claude-wait-checks`, whose fake `gh` answers from a dict.
 - External state is a reason to stub, not a reason to skip. Where a hook consults the
   world through PATH, a stub directory prepended to PATH is enough, and any variable
   whose ambient value would decide a case has to be unset in the test environment.
