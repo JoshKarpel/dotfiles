@@ -1,42 +1,12 @@
-#!/usr/bin/env bash
-# Wait, for a bounded time, on the checks of this branch's pull request, and say what happened.
-#
-# Claude runs this in the background after `git land`, and the harness re-invokes it when it exits.
-# `gh pr checks --watch` alone has no deadline, and says the same "no checks reported" for a push
-# GitHub hasn't registered yet as for a PR with merge conflicts, which gets no `pull_request` runs at
-# all, since GitHub can't build the merge commit they check out. Read as the first, the second turns
-# into restarting the watch, or a `sleep` loop, that waits on runs that will never exist. This exits
-# on the first state that will not change by waiting longer, and otherwise at the deadline, with a
-# verdict and what to do next.
-#
-# The deadline exists so a long run costs several short waits rather than one that outlives the prompt
-# cache (an hour): each wake is a chance to look at the runs still going for anything anomalous before
-# waiting again.
-#
-# It pins `HEAD` once at startup and waits on that commit alone: until the PR's head reaches it, so a
-# wait started straight after a push doesn't report the previous commit's results as this one's, and
-# no longer once a later push moves the PR's head past it. A land soon after another leaves two waits
-# running, and the older one then exits as superseded rather than following the new head, so every
-# verdict belongs to the commit it names and a stale one says so.
-#
-# Beside the verdict it looks for signs of trouble the verdict alone hides: a run slower than the
-# default branch's, one queued with no runner, a step stuck far past its usual time, a failure the
-# default branch shares or that has needed reruns there before, a workflow that failed without
-# reporting a check, a base that has moved on. Each signal prints only when
-# something looks off, and says nothing at all when it looks normal: the point is to surface a
-# potential problem for Claude to react to, not to report status, and a line saying all is well is
-# one more line to read past. A new signal follows the same rule, with its threshold set where a
-# normal run doesn't reach it.
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""Wait, for a bounded time, on the checks of this branch's pull request, and say what happened.
 
-set -euo pipefail
-
-usage() {
-  cat <<'EOF'
-usage: claude-wait-checks [--timeout SECONDS] [--interval SECONDS] [--grace SECONDS]
-
-Poll this branch's PR checks every --interval (default 30) seconds until they settle,
-for at most --timeout (default 900) seconds. --grace (default 180) is how long a PR
-with no checks at all is given for them to register before that counts as an answer.
+Poll this branch's PR checks every --interval seconds until they settle, for at most
+--timeout seconds. --grace is how long a PR with no checks at all is given for them
+to register before that counts as an answer.
 
 Exit status:
   0  every check passed            4  still pending at the deadline
@@ -44,442 +14,936 @@ Exit status:
   2  usage error                   6  no open PR for this branch
   3  the PR has merge conflicts    7  HEAD has commits origin lacks
                                    8  a later push superseded this commit
-EOF
-}
 
-# CLAUDE_HOOK_SELFTEST: set this env var to run the embedded self-tests. This marker line is how
-# `claude-hook-selftests` discovers participating scripts. `gh` is stubbed on PATH and answers from
-# environment variables, against a throwaway repo whose `origin` already has `HEAD`; run these with
-# `CLAUDE_HOOK_SELFTEST=1 claude-wait-checks`.
-if [[ -n "${CLAUDE_HOOK_SELFTEST:-}" ]]; then
-  SELF=$(realpath "$0")
-  fails=0
-  workdir=$(realpath "$(mktemp -d)")
-  trap 'rm -rf "$workdir"' EXIT
-  # shellcheck disable=SC2046
-  unset $(git rev-parse --local-env-vars)
-  export GIT_CONFIG_GLOBAL=/dev/null HOME="$workdir" XDG_CONFIG_HOME="$workdir"
-  export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
-  stubs="$workdir/stubs"
-  mkdir -p "$stubs"
+Claude runs this in the background after `git land`, and the harness re-invokes it
+when it exits. `gh pr checks --watch` alone has no deadline, and says the same "no
+checks reported" for a push GitHub hasn't registered yet as for a PR with merge
+conflicts, which gets no `pull_request` runs at all, since GitHub can't build the
+merge commit they check out. Read as the first, the second turns into restarting the
+watch, or a `sleep` loop, that waits on runs that will never exist. This exits on the
+first state that will not change by waiting longer, and otherwise at the deadline,
+with a verdict and what to do next.
 
-  repo="$workdir/repo"
-  git init -q --bare "$workdir/origin.git"
-  git init -q -b work "$repo"
-  git -C "$repo" commit -q --allow-empty -m one
-  git -C "$repo" remote add origin "$workdir/origin.git"
-  git -C "$repo" push -q origin work
-  head=$(git -C "$repo" rev-parse HEAD)
+The deadline exists so a long run costs several short waits rather than one that
+outlives the prompt cache (an hour): each wake is a chance to look at the runs still
+going for anything anomalous before waiting again.
 
-  # An unset GH_PR_JSON reproduces `gh pr view` finding no PR, and an unset GH_CHECKS_JSON
-  # `gh pr checks` finding no checks, which it reports as an error rather than an empty list. The
-  # `gh run list` variables split by what the script asks for: this commit's runs (GH_RUNS_JSON), the
-  # default branch's successful runs (GH_BASELINE_JSON), its latest completed run (GH_LATEST_JSON),
-  # and its run history with attempts (GH_HISTORY_JSON). GH_JOBS_<id> is a run's jobs, and
-  # GH_COMPARE_JSON the base comparison. A successful `pr view` or `run view` also writes a hint to
-  # stderr, as gh 2.105.0 does whenever it detects an agent in the environment.
-  cat >"$stubs/gh" <<'EOF'
-#!/usr/bin/env bash
-no_jobs='{"jobs":[]}' even='{"ahead_by":0,"files":[]}'
-hint() { printf 'hint: if you need to wait for this pull request, use this instead of polling:\n    gh event listen\n' >&2; }
-case "$1 $2" in
-  "pr view") [[ -n "${GH_PR_JSON:-}" ]] || { echo 'no pull requests found for branch "work"' >&2; exit 1; }
-    hint; printf '%s' "$GH_PR_JSON" ;;
-  "pr checks") [[ -n "${GH_CHECKS_JSON:-}" ]] || { echo "no checks reported on the 'work' branch" >&2; exit 1; }
-    printf '%s' "$GH_CHECKS_JSON" ;;
-  "run list")
-    case "$*" in
-      *--commit*) printf '%s' "${GH_RUNS_JSON:-[]}" ;;
-      *"--status success"*) printf '%s' "${GH_BASELINE_JSON:-[]}" ;;
-      *"--status completed"*) printf '%s' "${GH_LATEST_JSON:-[]}" ;;
-      *) printf '%s' "${GH_HISTORY_JSON:-[]}" ;;
-    esac ;;
-  "run view") var="GH_JOBS_$3"; hint; printf '%s' "${!var:-$no_jobs}" ;;
-  "repo view") echo main ;;
-  "api "*) printf '%s' "${GH_COMPARE_JSON:-$even}" ;;
-  *) exit 1 ;;
-esac
-EOF
-  chmod +x "$stubs/gh"
+It pins `HEAD` once at startup and waits on that commit alone: until the PR's head
+reaches it, so a wait started straight after a push doesn't report the previous
+commit's results as this one's, and no longer once a later push moves the PR's head
+past it. A land soon after another leaves two waits running, and the older one then
+exits as superseded rather than following the new head, so every verdict belongs to
+the commit it names and a stale one says so.
 
-  pr() { printf '{"number":7,"url":"https://example.com/pull/7","state":"%s","mergeable":"%s","headRefOid":"%s","baseRefName":"main"}' "$1" "$2" "$3"; }
-  check() { printf '{"name":"%s","workflow":"%s","bucket":"%s","state":"%s","startedAt":"0001-01-01T00:00:00Z","link":"https://example.com/%s"}' "$1" "$1" "$2" "$3" "$1"; }
-  # run <id> <workflow> <status> <conclusion> <created> <started> <updated>
-  run() { printf '{"databaseId":%s,"workflowName":"%s","status":"%s","conclusion":"%s","createdAt":"%s","startedAt":"%s","updatedAt":"%s","url":"https://example.com/run/%s"}' "$@" "$1"; }
+Beside the verdict it looks for signs of trouble the verdict alone hides: a run slower
+than the default branch's, one queued with no runner, a step stuck far past its usual
+time, a failure the default branch shares or that has needed reruns there before, a
+workflow that failed without reporting a check, a base that has moved on. Each signal
+prints only when something looks off, and says nothing at all when it looks normal:
+the point is to surface a potential problem for Claude to react to, not to report
+status, and a line saying all is well is one more line to read past. A new signal
+follows the same rule, with its threshold set where a normal run doesn't reach it.
+"""
 
-  # t <want-exit> <output-substring> [VAR=value ...]: by default one poll with no time left, so
-  # every non-final state reports as the deadline; FLAGS overrides that for a case needing two polls.
-  # A substring starting with `!` asserts it is absent instead, which is how the signals' silence on
-  # a normal run is pinned.
-  t() {
-    local want="$1" needle="$2" got out matched
-    shift 2
-    # shellcheck disable=SC2086
-    out=$(cd "$repo" && env -u GH_PR_JSON -u GH_CHECKS_JSON "$@" PATH="$stubs:$PATH" CLAUDE_HOOK_SELFTEST= \
-      "$SELF" ${FLAGS:---timeout 0 --grace 0} 2>&1) && got=0 || got=$?
-    if [[ "$needle" == '!'* ]]; then
-      [[ "$out" != *"${needle#!}"* ]] && matched=1 || matched=0
-    else
-      [[ "$out" == *"$needle"* ]] && matched=1 || matched=0
-    fi
-    [[ "$got" == "$want" && "$matched" == 1 ]] ||
-    { printf 'FAIL want=%s %q :: got=%s %s\n' "$want" "$needle" "$got" "$out"; fails=1; }
-  }
+from __future__ import annotations
 
-  open=$(pr OPEN MERGEABLE "$head")
-  t 0 "All 2 checks passed" GH_PR_JSON="$open" GH_CHECKS_JSON="[$(check ci pass SUCCESS),$(check lint skipping SKIPPED)]"
-  t 1 "ci (FAILURE)" GH_PR_JSON="$open" GH_CHECKS_JSON="[$(check ci fail FAILURE),$(check lint pending IN_PROGRESS)]"
-  t 1 "https://example.com/ci" GH_PR_JSON="$open" GH_CHECKS_JSON="[$(check ci cancel CANCELLED)]"
-  t 4 "lint (IN_PROGRESS)" GH_PR_JSON="$open" GH_CHECKS_JSON="[$(check ci pass SUCCESS),$(check lint pending IN_PROGRESS)]"
-  t 5 "No checks registered" GH_PR_JSON="$open"
-  # A conflicting PR gets no pull_request checks at all, and GitHub can still report CONFLICTING
-  # just after the push that resolved it, so it takes two polls in a row to count.
-  FLAGS="--timeout 1 --interval 1 --grace 0" \
-    t 3 "merge conflicts" GH_PR_JSON="$(pr OPEN CONFLICTING "$head")" GH_CHECKS_JSON="[$(check ci pending IN_PROGRESS)]"
-  FLAGS="--timeout 1 --interval 1 --grace 0" t 3 "resolve-conflicts" GH_PR_JSON="$(pr OPEN CONFLICTING "$head")"
-  t 4 "reports merge conflicts" GH_PR_JSON="$(pr OPEN CONFLICTING "$head")" GH_CHECKS_JSON="[$(check ci pending IN_PROGRESS)]"
-  t 4 "hasn't reached" GH_PR_JSON="$(pr OPEN CONFLICTING 0000000)"
-  # GitHub computes mergeability lazily, so UNKNOWN is a state to wait through, not a verdict.
-  t 0 "passed" GH_PR_JSON="$(pr OPEN UNKNOWN "$head")" GH_CHECKS_JSON="[$(check ci pass SUCCESS)]"
-  # Checks on a head GitHub hasn't moved to `HEAD` yet belong to the previous push.
-  t 4 "hasn't reached" GH_PR_JSON="$(pr OPEN MERGEABLE 0000000)" GH_CHECKS_JSON="[$(check ci pass SUCCESS)]"
-  t 6 "MERGED" GH_PR_JSON="$(pr MERGED UNKNOWN "$head")"
-  # A PR head that descends from HEAD is a later push, whose own wait reports on it.
-  next=$(git -C "$repo" commit-tree -p "$head" -m two "$(git -C "$repo" rev-parse "HEAD^{tree}")")
-  t 8 "superseded" GH_PR_JSON="$(pr OPEN MERGEABLE "$next")" GH_CHECKS_JSON="[$(check ci pass SUCCESS)]"
-  short=$(git -C "$repo" rev-parse --short HEAD)
-  t 0 "passed on PR #7 at $short" GH_PR_JSON="$open" GH_CHECKS_JSON="[$(check ci pass SUCCESS)]"
-  t 6 "No pull request"
-  # The default branch lands without a PR, so pointing at `git land` would send Claude in a circle.
-  git -C "$repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/work
-  t 6 "the default branch, which lands without one"
-  git -C "$repo" symbolic-ref --delete refs/remotes/origin/HEAD
+# CLAUDE_HOOK_SELFTEST: set this env var to run the embedded self-tests (`selftest`), which drive
+# `wait` with a fake gh and a fake clock against a throwaway repo. This marker line is how
+# `claude-hook-selftests` discovers participating scripts.
 
-  # Signals. Times in 2020 are long past, so anything measured against now is far over its threshold.
-  T=2026-01-01T00:00 old=2020-01-01T00:00:00Z
-  passed="[$(check ci pass SUCCESS)]" failed="[$(check ci fail FAILURE)]" going="[$(check ci pending IN_PROGRESS)]"
-  quick="[$(run 1 ci completed success $T:00Z $T:00Z $T:29Z)]"
-  base="[$(run 2 ci completed success $T:00Z $T:00Z $T:30Z),$(run 3 ci completed success $T:00Z $T:00Z $T:33Z),$(run 4 ci completed success $T:00Z $T:00Z 2026-01-01T00:01:06Z)]"
-  t 0 "!Worth a look" GH_PR_JSON="$open" GH_CHECKS_JSON="$passed" GH_RUNS_JSON="$quick" GH_BASELINE_JSON="$base"
-  t 0 "ci took 3m, slower than any of its last 3 successful runs on main (30s to 66s)" GH_PR_JSON="$open" \
-    GH_CHECKS_JSON="$passed" GH_RUNS_JSON="[$(run 1 ci completed success $T:00Z $T:00Z 2026-01-01T00:03:20Z)]" GH_BASELINE_JSON="$base"
-  # Too few runs on the default branch to call anything slow.
-  t 4 "!slower than" GH_PR_JSON="$open" GH_CHECKS_JSON="$going" GH_RUNS_JSON="[$(run 1 ci in_progress '' $old $old $old)]" \
-    GH_BASELINE_JSON="[$(run 2 ci completed success $T:00Z $T:00Z $T:30Z)]"
-  t 4 "ci has taken" GH_PR_JSON="$open" GH_CHECKS_JSON="$going" GH_RUNS_JSON="[$(run 1 ci in_progress '' $old $old $old)]" GH_BASELINE_JSON="$base"
-  t 4 "lint has been queued for" GH_PR_JSON="$open" GH_CHECKS_JSON="$going" GH_RUNS_JSON="[$(run 5 lint queued '' $old $old $old)]"
-  steps_now='{"jobs":[{"name":"build","status":"in_progress","url":"https://example.com/job","steps":[{"name":"test","status":"in_progress","startedAt":"'$old'"}]}]}'
-  steps_then='{"jobs":[{"name":"build","status":"completed","steps":[{"name":"test","status":"completed","conclusion":"success","startedAt":"'$T':00Z","completedAt":"'$T':10Z"}]}]}'
-  t 4 'build has been on step "test"' GH_PR_JSON="$open" GH_CHECKS_JSON="$going" GH_RUNS_JSON="[$(run 1 ci in_progress '' $old $old $old)]" \
-    GH_BASELINE_JSON="$base" GH_JOBS_1="$steps_now" GH_JOBS_2="$steps_then"
-  t 4 "at most 10s" GH_PR_JSON="$open" GH_CHECKS_JSON="$going" GH_RUNS_JSON="[$(run 1 ci in_progress '' $old $old $old)]" \
-    GH_BASELINE_JSON="$base" GH_JOBS_1="$steps_now" GH_JOBS_2="$steps_then"
-  # gh's hint on a successful call stays out of what the script parses (every case above would fail
-  # on it otherwise), and reaches the output once, however many calls print it: here one `pr view`
-  # and four `run view`s.
-  hints=$(cd "$repo" && env GH_PR_JSON="$open" GH_CHECKS_JSON="$going" GH_RUNS_JSON="[$(run 1 ci in_progress '' $old $old $old)]" \
-      GH_BASELINE_JSON="$base" GH_JOBS_1="$steps_now" PATH="$stubs:$PATH" CLAUDE_HOOK_SELFTEST= \
-    "$SELF" --timeout 0 --grace 0 2>&1 | grep -c '^hint:') || true
-  [[ "$hints" == 1 ]] || { printf 'FAIL want the hint shown once :: got it %s times\n' "$hints"; fails=1; }
-  t 4 "It changes nothing here" GH_PR_JSON="$open" GH_CHECKS_JSON="$going"
-  t 1 "ci is failing on main too" GH_PR_JSON="$open" GH_CHECKS_JSON="$failed" GH_LATEST_JSON='[{"conclusion":"failure","url":"https://example.com/main"}]'
-  t 1 "!failing on main" GH_PR_JSON="$open" GH_CHECKS_JSON="$failed" GH_LATEST_JSON='[{"conclusion":"success","url":"https://example.com/main"}]'
-  t 1 "ci needed a rerun in 1 of its last 2 runs on main" GH_PR_JSON="$open" GH_CHECKS_JSON="$failed" \
-    GH_HISTORY_JSON='[{"attempt":1,"url":"https://example.com/a"},{"attempt":2,"url":"https://example.com/b"}]'
-  t 1 "!rerun" GH_PR_JSON="$open" GH_CHECKS_JSON="$failed" GH_HISTORY_JSON='[{"attempt":1,"url":"https://example.com/a"}]'
-  t 0 "lint concluded startup_failure without reporting a check" GH_PR_JSON="$open" GH_CHECKS_JSON="$passed" \
-    GH_RUNS_JSON="[$(run 1 ci completed success $T:00Z $T:00Z $T:29Z),$(run 5 lint completed startup_failure $T:00Z $T:00Z $T:00Z)]"
-  t 0 "they change .github/workflows/ci.yml:" GH_PR_JSON="$open" GH_CHECKS_JSON="$passed" \
-    GH_COMPARE_JSON='{"ahead_by":3,"files":[{"filename":".github/workflows/ci.yml"},{"filename":"README.md"}]}'
-  t 0 "main has 80 commits this branch lacks" GH_PR_JSON="$open" GH_CHECKS_JSON="$passed" GH_COMPARE_JSON='{"ahead_by":80,"files":[]}'
-  t 0 "!lacks" GH_PR_JSON="$open" GH_CHECKS_JSON="$passed" GH_COMPARE_JSON='{"ahead_by":3,"files":[{"filename":"README.md"}]}'
+import argparse
+import enum
+import io
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Protocol, TextIO
 
-  git -C "$repo" commit -q --allow-empty -m two
-  t 7 "1 commit" GH_PR_JSON="$open" GH_CHECKS_JSON="[$(check ci pass SUCCESS)]"
 
-  out=$(CLAUDE_HOOK_SELFTEST= "$SELF" --interval 2>&1) && got=0 || got=$?
-  [[ "$got" == 2 && "$out" == *usage* ]] || { printf 'FAIL want=2 usage :: got=%s %s\n' "$got" "$out"; fails=1; }
-  if [[ "$fails" == 0 ]]; then
-    echo "$(basename "$0"): all self-tests passed"
-  fi
-  exit "$fails"
-fi
+class Exit(enum.IntEnum):
+    """The exit statuses the module docstring lists, which the caller acts on."""
 
-timeout=900 interval=30 grace=180
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --timeout | --interval | --grace)
-      [[ "${2:-}" =~ ^[0-9]+$ ]] || { usage >&2; exit 2; }
-      declare "${1#--}=$2"
-      shift 2
-      ;;
-    -h | --help) usage; exit 0 ;;
-    *) usage >&2; exit 2 ;;
-  esac
-done
+    PASSED = 0
+    FAILED = 1
+    CONFLICTS = 3
+    TIMEOUT = 4
+    NO_CHECKS = 5
+    NO_PR = 6
+    UNLANDED = 7
+    SUPERSEDED = 8
 
-unlanded=$(git rev-list --count HEAD --not --remotes=origin)
-if [[ "$unlanded" -gt 0 ]]; then
-  commits="$unlanded commits"
-  [[ "$unlanded" != 1 ]] || commits="1 commit"
-  echo "HEAD has $commits that origin lacks, so no check can run on it yet. Land them with \`git land\`, then wait again."
-  exit 7
-fi
-head=$(git rev-parse HEAD)
-short=$(git rev-parse --short HEAD)
 
-gh_err=$(mktemp) gh_seen=$(mktemp)
-trap 'rm -f "$gh_err" "$gh_seen"' EXIT
+class Verdict(enum.Enum):
+    """Which verdict the signals are looked for beside, since each verdict wants different ones."""
 
-# Runs gh with its stdout alone as the output, so a caller parses nothing gh wrote to stderr. Under
-# an agent, gh 2.105.0 writes a hint to stderr after a successful `pr view`, `run view`, or PR read
-# through `gh api`, and no setting turns it off. A failure's stderr passes through whole; a
-# success's passes through once per distinct message, since the poll would otherwise repeat the
-# same hint every interval, and says it changes nothing, so Claude can pass it on without acting
-# on it. The record of what has been shown is a file because callers run this in subshells.
-gh_stdout() {
-  local err status=0 sum
-  { err=$(gh "$@" 2>&1 >&3 3>&-) || status=$?; } 3>&1
-  if ((status != 0)); then
-    printf '%s\n' "$err" >&2
-    return "$status"
-  fi
-  [[ -n "$err" ]] || return 0
-  sum=$(cksum <<<"$err")
-  ! grep -qxF "$sum" "$gh_seen" || return 0
-  printf '%s\n' "$sum" >>"$gh_seen"
-  printf 'gh wrote this to stderr on a call that succeeded. It changes nothing here, and this script still does the waiting; mention it to Josh if it is news:\n%s\n' "$err" >&2
-}
+    PASS = "pass"
+    FAIL = "fail"
+    TIMEOUT = "timeout"
+    NONE = "none"
 
-# Prints the checks as a JSON array, empty when GitHub has none for the PR's head yet. `gh pr checks`
-# reports that case as an error, and its exit status says nothing about the checks under --json.
-read_checks() {
-  local out err
-  err=$(mktemp)
-  if out=$(gh pr checks --json name,workflow,bucket,state,startedAt,link 2>"$err"); then
-    rm -f "$err"
-    printf '%s' "$out"
-    return 0
-  fi
-  if grep -q 'no checks reported' "$err"; then
-    rm -f "$err"
-    echo '[]'
-    return 0
-  fi
-  cat "$err" >&2
-  rm -f "$err"
-  return 1
-}
 
-# One line per check matching the jq filter, with how long a started one has been running.
-describe() {
-  jq -r --arg want "$2" '.[] | select(.bucket | IN($want | split(",")[])) |
-    "  \(.name) (\(.state))" +
-    (if .startedAt | startswith("0001") then "" else
-      ", \((now - (.startedAt | fromdate)) / 60 | floor)m since it started" end) +
-    (if .link // "" | length > 0 then ": \(.link)" else "" end)' <<<"$1"
-}
+# Thresholds for the signals, each set where a normal run doesn't reach it.
+SLOWER_THAN_MEDIAN = 1.5  # a run is slow past every recent one on the default branch and this multiple of their median
+QUEUED = timedelta(minutes=5)  # a run queued this long without starting has no runner taking it
+STEP_FACTOR = 2  # a step is slow past this multiple of its slowest recent successful run...
+STEP_FLOOR = timedelta(minutes=1)  # ...and past this, so a step that usually takes a second isn't flagged at three
+BEHIND_COMMITS = 50  # a base this far ahead makes the checks a test against an old one
+HISTORY_RUNS = 20  # how many of the default branch's runs to look through for reruns
 
-# Thresholds for the signals below, each set where a normal run doesn't reach it.
-SLOWER_THAN_MEDIAN=1.5 # a run is slow past every recent one on the default branch and this multiple of their median
-QUEUED_SECONDS=300     # a run queued this long without starting has no runner taking it
-STEP_FACTOR=2          # a step is slow past this multiple of its slowest recent successful run...
-STEP_FLOOR_SECONDS=60  # ...and past this, so a step that usually takes a second isn't flagged at three
-BEHIND_COMMITS=50      # a base this far ahead makes the checks a test against an old one
-HISTORY_RUNS=20        # how many of the default branch's runs to look through for reruns
+FINISHED_WELL = frozenset({"success", "skipped", "neutral"})
+WAITING_TO_START = frozenset({"queued", "waiting", "pending", "requested"})
+CI_FILE = re.compile(r"^\.github/workflows/|(^|/)action\.ya?ml$")
+# `gh pr checks` reports a check that hasn't started with this zero time rather than null.
+NOT_STARTED = "0001"
 
-JQ_DEFS='def fmt: if . < 120 then "\(floor)s" else "\(. / 60 | floor)m" end;
-  def took: (.updatedAt | fromdate) - (.startedAt | fromdate);
-  def age(f): now - (f | fromdate);'
 
-# The workflows behind the checks that failed, one per line.
-failed_workflows() {
-  jq -r '.[] | select(.bucket | IN("fail", "cancel")) | .workflow // "" | select(. != "")' <<<"$checks" | sort -u
-}
+def parse_time(text: str) -> datetime:
+    """Parse one of GitHub's ISO-8601 UTC timestamps."""
+    return datetime.fromisoformat(text)
 
-# A run that ended badly without a check of its own: a workflow file GitHub rejects fails at startup
-# and reports nothing to `gh pr checks`, so the verdict can't see it.
-runs_without_checks() {
-  jq -r --argjson checks "$checks" '
-    ($checks | map(.workflow // "")) as $reported
-    | .[] | select(.status == "completed" and (.conclusion | IN("success", "skipped", "neutral") | not))
-    | select(.workflowName | IN($reported[]) | not)
-    | "  - \(.workflowName) concluded \(.conclusion) without reporting a check, which usually means GitHub rejected its workflow file: \(.url)"' <<<"$runs"
-}
 
-# A run slower than every recent successful run of its workflow on the default branch.
-slow_runs() {
-  local name baseline
-  while IFS= read -r name; do
-    baseline=$(gh_stdout run list --workflow "$name" --branch "$default" --status success --limit 5 --json startedAt,updatedAt) || continue
-    jq -r --arg name "$name" --arg default "$default" --argjson base "$baseline" --argjson factor "$SLOWER_THAN_MEDIAN" "$JQ_DEFS"'
-      (map(select(.workflowName == $name)) | max_by(.startedAt)) as $run
-      | ($base | map(took) | sort) as $b
-      | ($run | if .status == "completed" then took else age(.startedAt) end) as $d
-      | select(($b | length) >= 3 and $d > $b[-1] and $d > $factor * $b[$b | length / 2 | floor])
-      | "  - \($name) \(if $run.status == "completed" then "took" else "has taken" end) \($d | fmt), slower than any of its last \($b | length) successful runs on \($default) (\($b[0] | fmt) to \($b[-1] | fmt)): \($run.url)"
-    ' <<<"$runs"
-  done < <(jq -r '.[] | select(.status | IN("completed", "in_progress")) | .workflowName' <<<"$runs" | sort -u)
-}
+def parse_optional_time(text: str | None) -> datetime | None:
+    """Parse a timestamp GitHub leaves null (or empty) for something that hasn't happened."""
+    return parse_time(text) if text else None
 
-# A run waiting to start for longer than a runner normally takes to pick one up.
-queued_runs() {
-  jq -r --argjson limit "$QUEUED_SECONDS" "$JQ_DEFS"'
-    .[] | select(.status | IN("queued", "waiting", "pending", "requested")) | select(age(.createdAt) > $limit)
-    | "  - \(.workflowName) has been \(.status) for \(age(.createdAt) | fmt) without starting, so no runner may be taking it (a self-hosted runner offline, a concurrency limit, an environment awaiting approval): \(.url)"' <<<"$runs"
-}
 
-# A step running far longer than the same job's step took in recent successful runs on the default
-# branch, which says where a slow run is stuck rather than only that it is slow.
-slow_steps() {
-  local id name jobs past
-  while IFS=$'\t' read -r id name; do
-    jobs=$(gh_stdout run view "$id" --json jobs) || continue
-    past=$(gh_stdout run list --workflow "$name" --branch "$default" --status success --limit 3 --json databaseId |
-    jq -r '.[].databaseId' | while IFS= read -r past_id; do gh_stdout run view "$past_id" --json jobs; done | jq -s 'map(.jobs[])') || continue
-    jq -r --arg default "$default" --argjson past "$past" --argjson factor "$STEP_FACTOR" --argjson floor "$STEP_FLOOR_SECONDS" "$JQ_DEFS"'
-      def step_took: (.completedAt | fromdate) - (.startedAt | fromdate);
-      .jobs[] | select(.status == "in_progress") as $job
-      | $job.steps[] | select(.status == "in_progress") as $step
-      | ($past | map(select(.name == $job.name) | .steps[] | select(.name == $step.name and .conclusion == "success") | step_took) | max) as $usual
-      | age($step.startedAt) as $d
-      | select($usual != null and $d > $floor and $d > $factor * $usual)
-      | "  - \($job.name) has been on step \"\($step.name)\" for \($d | fmt), which took at most \($usual | fmt) in its last few successful runs on \($default): \($job.url)"
-    ' <<<"$jobs"
-  done < <(jq -r '.[] | select(.status == "in_progress") | [.databaseId, .workflowName] | @tsv' <<<"$runs")
-}
+@dataclass(frozen=True, slots=True)
+class PullRequest:
+    """The fields of `gh pr view` the wait decides on."""
 
-# A failed workflow whose latest finished run on the default branch failed too.
-failing_on_default() {
-  local name latest
-  while IFS= read -r name; do
-    latest=$(gh_stdout run list --workflow "$name" --branch "$default" --status completed --limit 1 --json conclusion,url) || continue
-    jq -r --arg name "$name" --arg default "$default" '.[] | select(.conclusion == "failure")
-      | "  - \($name) is failing on \($default) too, so this failure may not come from this change: \(.url)"' <<<"$latest"
-  done < <(failed_workflows)
-}
+    number: int
+    state: str
+    mergeable: str
+    head: str
+    base: str
 
-# A failed workflow that has needed reruns on the default branch.
-flaky() {
-  local name history
-  while IFS= read -r name; do
-    history=$(gh_stdout run list --workflow "$name" --branch "$default" --limit "$HISTORY_RUNS" --json attempt,url) || continue
-    jq -r --arg name "$name" --arg default "$default" '
-      [.[] | select(.attempt > 1)] as $reruns | select($reruns != [])
-      | "  - \($name) needed a rerun in \($reruns | length) of its last \(length) runs on \($default), so this failure may be flaky: compare it with \($reruns[0].url)"' <<<"$history"
-  done < <(failed_workflows)
-}
+    @classmethod
+    def parse(cls, raw: dict[str, object]) -> PullRequest:
+        return cls(
+            number=int(str(raw["number"])),
+            state=str(raw["state"]),
+            mergeable=str(raw["mergeable"]),
+            head=str(raw["headRefOid"]),
+            base=str(raw["baseRefName"]),
+        )
 
-# A base that has moved on: changing CI itself, or by enough that the checks tested an old one.
-behind_base() {
-  local compare
-  compare=$(gh_stdout api "repos/{owner}/{repo}/compare/$head...$base") || return 0
-  jq -r --arg base "$base" --argjson limit "$BEHIND_COMMITS" '
-    [.files[]?.filename | select(test("^\\.github/workflows/|(^|/)action\\.ya?ml$"))] as $ci
-    | if $ci != [] then
-        "  - \($base) has \(.ahead_by) commits this branch lacks, and they change \($ci | join(", ")): the checks here may differ from what \($base) now runs. Merging it in (the resolve-conflicts skill) brings them."
-      elif .ahead_by > $limit then
-        "  - \($base) has \(.ahead_by) commits this branch lacks, so these checks tested it against an old base. Merging it in (the resolve-conflicts skill) brings it up to date."
-      else empty end' <<<"$compare"
-}
 
-# The signals that apply to a verdict, under one heading, or nothing when none fires. A lookup that
-# fails leaves its error on stderr and its signal silent, since none of them changes the verdict.
-anomalies() {
-  local verdict="$1" runs default found
-  runs=$(gh_stdout run list --commit "$head" --limit 100 \
-    --json databaseId,workflowName,status,conclusion,createdAt,startedAt,updatedAt,url) || return 0
-  default=$(gh_stdout repo view --json defaultBranchRef --jq .defaultBranchRef.name) || return 0
-  found=$(
-    runs_without_checks
-    case "$verdict" in
-      pass) slow_runs; behind_base ;;
-      fail) failing_on_default; flaky; slow_runs; behind_base ;;
-      timeout) queued_runs; slow_steps; slow_runs; behind_base ;;
-    esac
-  )
-  [[ -n "$found" ]] || return 0
-  echo "Worth a look:"
-  printf '%s\n' "$found"
-}
+@dataclass(frozen=True, slots=True)
+class Check:
+    """One row of `gh pr checks`; `started` is None for a check that hasn't started."""
 
-checks='[]'
-start=$(date +%s)
-while true; do
-  elapsed=$(($(date +%s) - start))
+    name: str
+    workflow: str
+    bucket: str
+    state: str
+    started: datetime | None
+    link: str
 
-  if ! pr=$(gh_stdout pr view --json number,url,state,mergeable,headRefOid,baseRefName 2>"$gh_err"); then
-    if grep -q 'no pull requests found' "$gh_err"; then
-      if [[ "$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" == "origin/$(git symbolic-ref --quiet --short HEAD)" ]]; then
-        echo "No pull request: this is the default branch, which lands without one, so there are no PR checks to wait on."
-        exit 6
-      fi
-      echo "No pull request for this branch, so there are no checks to wait on. \`git land\` opens one."
-      exit 6
-    fi
-    cat "$gh_err" >&2
-    exit 1
-  fi
-  cat "$gh_err" >&2
-  number=$(jq -r .number <<<"$pr")
-  state=$(jq -r .state <<<"$pr")
-  base=$(jq -r .baseRefName <<<"$pr")
-  if [[ "$state" != OPEN ]]; then
-    echo "PR #$number is $state, so there is nothing to wait on."
-    exit 6
-  fi
+    @classmethod
+    def parse(cls, raw: dict[str, str]) -> Check:
+        started = raw["startedAt"]
+        return cls(
+            name=raw["name"],
+            workflow=raw["workflow"] or "",
+            bucket=raw["bucket"],
+            state=raw["state"],
+            started=None if started.startswith(NOT_STARTED) else parse_time(started),
+            link=raw["link"] or "",
+        )
 
-  # Mergeability is only read once the PR's head is this commit, and only believed when it repeats:
-  # GitHub can report the conflict a moment after the push that resolved it. A head this clone has
-  # never seen can't be a later push from here, so it counts as GitHub not having caught up.
-  pr_head=$(jq -r .headRefOid <<<"$pr")
-  if [[ "$pr_head" != "$head" ]] && git merge-base --is-ancestor "$head" "$pr_head" 2>/dev/null; then
-    echo "PR #$number's head moved from $short to $(git rev-parse --short "$pr_head"), so a later push superseded this wait. A land from here started its own wait, which reports on it; if nothing is waiting on that commit (a push from elsewhere, or GitHub updating the branch), pull it and run claude-wait-checks again."
-    exit 8
-  elif [[ "$pr_head" != "$head" ]]; then
-    conflicts=0
-    pending="PR #$number's head hasn't reached HEAD ($short) yet, so GitHub hasn't registered the push."
-  elif [[ "$(jq -r .mergeable <<<"$pr")" == CONFLICTING ]]; then
-    conflicts=$((${conflicts:-0} + 1))
-    if ((conflicts >= 2)); then
-      echo "PR #$number has merge conflicts with its base, so GitHub won't run its pull_request checks until they are resolved, however long this waits. Use the resolve-conflicts skill to merge the base branch in, then \`git land\` and wait again."
-      exit 3
-    fi
-    pending="PR #$number reports merge conflicts; looking once more, since GitHub can lag the push that resolved them."
-  else
-    conflicts=0
-    checks=$(read_checks)
-    total=$(jq length <<<"$checks")
-    failed=$(describe "$checks" fail,cancel)
-    if [[ -n "$failed" ]]; then
-      printf 'Checks failed on PR #%s at %s:\n%s\n' "$number" "$short" "$failed"
-      anomalies fail
-      echo "Read the failure (\`gh run view <run-id> --log-failed\`; the debug-gha skill covers it), fix it, and land again."
-      exit 1
-    fi
-    if [[ "$total" == 0 ]]; then
-      if ((elapsed >= grace)); then
-        echo "No checks registered on PR #$number at $short after ${elapsed}s. The repo may run no CI for this change (path filters, or no workflows at all); \`gh run list --branch $(git branch --show-current)\` says whether anything ran."
-        anomalies none
-        exit 5
-      fi
-      pending="No checks have registered on PR #$number yet."
-    else
-      still=$(describe "$checks" pending)
-      if [[ -z "$still" ]]; then
-        echo "All $total checks passed on PR #$number at $short."
-        anomalies pass
-        exit 0
-      fi
-      pending=$(printf 'Still pending on PR #%s at %s:\n%s' "$number" "$short" "$still")
-    fi
-  fi
 
-  if ((elapsed >= timeout)); then
-    printf '%s\n' "$pending"
-    anomalies timeout
-    echo "Stopped waiting after $((elapsed / 60))m. Look over the runs still going (\`gh run view <run-id>\`) for anything anomalous, starting with whatever is flagged above, then run claude-wait-checks in the background again."
-    exit 4
-  fi
-  sleep "$interval"
-done
+@dataclass(frozen=True, slots=True)
+class Run:
+    """One workflow run from `gh run list`; `conclusion` is empty until it completes."""
+
+    id: int
+    workflow: str
+    status: str
+    conclusion: str
+    created: datetime
+    started: datetime
+    updated: datetime
+    url: str
+
+    @classmethod
+    def parse(cls, raw: dict[str, object]) -> Run:
+        return cls(
+            id=int(str(raw["databaseId"])),
+            workflow=str(raw["workflowName"]),
+            status=str(raw["status"]),
+            conclusion=str(raw["conclusion"]),
+            created=parse_time(str(raw["createdAt"])),
+            started=parse_time(str(raw["startedAt"])),
+            updated=parse_time(str(raw["updatedAt"])),
+            url=str(raw["url"]),
+        )
+
+    def took(self) -> timedelta:
+        return self.updated - self.started
+
+
+@dataclass(frozen=True, slots=True)
+class Step:
+    """One step of a job, as `gh run view --json jobs` reports it."""
+
+    name: str
+    status: str
+    conclusion: str | None
+    started: datetime | None
+    completed: datetime | None
+
+    @classmethod
+    def parse(cls, raw: dict[str, str | None]) -> Step:
+        return cls(
+            name=str(raw["name"]),
+            status=str(raw["status"]),
+            conclusion=raw.get("conclusion"),
+            started=parse_optional_time(raw.get("startedAt")),
+            completed=parse_optional_time(raw.get("completedAt")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Job:
+    """One job of a run, with its steps."""
+
+    name: str
+    status: str
+    url: str
+    steps: tuple[Step, ...]
+
+    @classmethod
+    def parse(cls, raw: dict[str, object]) -> Job:
+        steps = raw["steps"]
+        if not isinstance(steps, list):
+            raise TypeError(f"a job's steps should be a list, not {steps!r}")
+        return cls(
+            name=str(raw["name"]),
+            status=str(raw["status"]),
+            url=str(raw.get("url") or ""),
+            steps=tuple(Step.parse(step) for step in steps),
+        )
+
+
+def parse_jobs(text: str) -> list[Job]:
+    return [Job.parse(job) for job in json.loads(text)["jobs"]]
+
+
+def fmt(duration: timedelta) -> str:
+    """A duration as whole seconds under two minutes, and whole minutes past that."""
+    seconds = duration.total_seconds()
+    return f"{math.floor(seconds)}s" if seconds < 120 else f"{math.floor(seconds / 60)}m"
+
+
+def describe(checks: Sequence[Check], buckets: frozenset[str], now: datetime) -> list[str]:
+    """One line per check in `buckets`, with how long a started one has been running."""
+    lines = []
+    for check in checks:
+        if check.bucket not in buckets:
+            continue
+        line = f"  {check.name} ({check.state})"
+        if check.started is not None:
+            line += f", {math.floor((now - check.started).total_seconds() / 60)}m since it started"
+        if check.link:
+            line += f": {check.link}"
+        lines.append(line)
+    return lines
+
+
+def failed_workflows(checks: Sequence[Check]) -> list[str]:
+    """The workflows behind the checks that failed."""
+    return sorted({check.workflow for check in checks if check.bucket in {"fail", "cancel"} and check.workflow})
+
+
+def runs_without_checks(runs: Sequence[Run], checks: Sequence[Check]) -> list[str]:
+    """A run that ended badly without a check of its own: a workflow file GitHub rejects fails at
+    startup and reports nothing to `gh pr checks`, so the verdict can't see it."""
+    reported = {check.workflow for check in checks}
+    return [
+        f"  - {run.workflow} concluded {run.conclusion} without reporting a check, which usually means GitHub rejected its workflow file: {run.url}"
+        for run in runs
+        if run.status == "completed" and run.conclusion not in FINISHED_WELL and run.workflow not in reported
+    ]
+
+
+def slow_run(name: str, runs: Sequence[Run], baseline: Sequence[timedelta], default: str, now: datetime) -> str | None:
+    """Flag the latest run of `name` when it's slower than every recent successful run on the
+    default branch and well past their median; needs three of them to call anything slow."""
+    run = max((run for run in runs if run.workflow == name), key=lambda run: run.started)
+    usual = sorted(baseline)
+    done = run.status == "completed"
+    took = run.took() if done else now - run.started
+    if len(usual) < 3 or took <= usual[-1] or took <= SLOWER_THAN_MEDIAN * usual[len(usual) // 2]:
+        return None
+    verb = "took" if done else "has taken"
+    return f"  - {name} {verb} {fmt(took)}, slower than any of its last {len(usual)} successful runs on {default} ({fmt(usual[0])} to {fmt(usual[-1])}): {run.url}"
+
+
+def queued_runs(runs: Sequence[Run], now: datetime) -> list[str]:
+    """A run waiting to start for longer than a runner normally takes to pick one up."""
+    return [
+        f"  - {run.workflow} has been {run.status} for {fmt(now - run.created)} without starting, so no runner may be taking it (a self-hosted runner offline, a concurrency limit, an environment awaiting approval): {run.url}"
+        for run in runs
+        if run.status in WAITING_TO_START and now - run.created > QUEUED
+    ]
+
+
+def slow_steps(jobs: Sequence[Job], past: Sequence[Job], default: str, now: datetime) -> list[str]:
+    """A step running far longer than the same job's step took in recent successful runs on the
+    default branch, which says where a slow run is stuck rather than only that it is slow."""
+    lines = []
+    for job in jobs:
+        if job.status != "in_progress":
+            continue
+        for step in job.steps:
+            if step.status != "in_progress" or step.started is None:
+                continue
+            usual = max(
+                (
+                    then.completed - then.started
+                    for old in past
+                    if old.name == job.name
+                    for then in old.steps
+                    if then.name == step.name and then.conclusion == "success" and then.started and then.completed
+                ),
+                default=None,
+            )
+            taken = now - step.started
+            if usual is None or taken <= STEP_FLOOR or taken <= STEP_FACTOR * usual:
+                continue
+            lines.append(
+                f'  - {job.name} has been on step "{step.name}" for {fmt(taken)}, which took at most {fmt(usual)} in its last few successful runs on {default}: {job.url}'
+            )
+    return lines
+
+
+def failing_on_default(name: str, latest: Sequence[dict[str, str]], default: str) -> list[str]:
+    """A failed workflow whose latest finished run on the default branch failed too."""
+    return [
+        f"  - {name} is failing on {default} too, so this failure may not come from this change: {run['url']}"
+        for run in latest
+        if run["conclusion"] == "failure"
+    ]
+
+
+def flaky(name: str, history: Sequence[dict[str, object]], default: str) -> str | None:
+    """A failed workflow that has needed reruns on the default branch."""
+    reruns = [run for run in history if int(str(run["attempt"])) > 1]
+    if not reruns:
+        return None
+    return f"  - {name} needed a rerun in {len(reruns)} of its last {len(history)} runs on {default}, so this failure may be flaky: compare it with {reruns[0]['url']}"
+
+
+def behind_base(compare: dict[str, object], base: str) -> str | None:
+    """A base that has moved on: changing CI itself, or by enough that the checks tested an old one."""
+    ahead = int(str(compare["ahead_by"]))
+    files = compare.get("files") or []
+    if not isinstance(files, list):
+        raise TypeError(f"a comparison's files should be a list, not {files!r}")
+    ci = [str(changed["filename"]) for changed in files if CI_FILE.search(str(changed["filename"]))]
+    if ci:
+        return f"  - {base} has {ahead} commits this branch lacks, and they change {', '.join(ci)}: the checks here may differ from what {base} now runs. Merging it in (the resolve-conflicts skill) brings them."
+    if ahead > BEHIND_COMMITS:
+        return f"  - {base} has {ahead} commits this branch lacks, so these checks tested it against an old base. Merging it in (the resolve-conflicts skill) brings it up to date."
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class GhResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+class GhError(Exception):
+    """A gh call that exited non-zero, carrying its stderr for the caller to read or show."""
+
+    def __init__(self, stderr: str) -> None:
+        super().__init__(stderr)
+        self.stderr = stderr
+
+
+def execute_gh(args: Sequence[str]) -> GhResult:
+    done = subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
+    return GhResult(done.returncode, done.stdout, done.stderr)
+
+
+@dataclass(frozen=True, slots=True)
+class Gh:
+    """Runs gh, returning its stdout alone, so nothing gh writes to stderr is parsed.
+
+    Under an agent, gh 2.105.0 writes a hint to stderr after a successful `pr view`, `run view`,
+    or PR read through `gh api`, and no setting turns it off. A failure's stderr goes to the
+    caller in `GhError`; a success's goes to `err` once per distinct message, since the poll would
+    otherwise repeat the same hint every interval, and says it changes nothing, so Claude can pass
+    it on without acting on it.
+    """
+
+    execute: Callable[[Sequence[str]], GhResult]
+    err: TextIO
+    seen: set[str] = field(default_factory=set)
+
+    def __call__(self, *args: str) -> str:
+        result = self.execute(args)
+        if result.returncode != 0:
+            raise GhError(result.stderr)
+        note = result.stderr.rstrip("\n")
+        if note and note not in self.seen:
+            self.seen.add(note)
+            self.err.write(
+                "gh wrote this to stderr on a call that succeeded. It changes nothing here, and this script still does the waiting; mention it to Josh if it is news:\n"
+                f"{note}\n"
+            )
+        return result.stdout
+
+
+@dataclass(frozen=True, slots=True)
+class Git:
+    """The clone this waits from; `env` is None to inherit the process's environment."""
+
+    path: Path
+    env: dict[str, str] | None = None
+
+    def run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", str(self.path), *args], capture_output=True, text=True, env=self.env, check=False)
+
+    def output(self, *args: str) -> str:
+        done = self.run(*args)
+        if done.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)} failed: {done.stderr}")
+        return done.stdout.strip()
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        """False too when `descendant` is a commit this clone has never seen."""
+        return self.run("merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
+
+    def is_default_branch(self) -> bool:
+        remote_head = self.run("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD").stdout.strip()
+        branch = self.run("symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+        return remote_head == f"origin/{branch}"
+
+
+class Clock(Protocol):
+    def now(self) -> datetime: ...
+    def sleep(self, duration: timedelta) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SystemClock:
+    def now(self) -> datetime:
+        return datetime.now(UTC)
+
+    def sleep(self, duration: timedelta) -> None:
+        time.sleep(duration.total_seconds())
+
+
+@dataclass(frozen=True, slots=True)
+class Options:
+    timeout: timedelta
+    interval: timedelta
+    grace: timedelta
+
+
+def read_checks(gh: Gh) -> list[Check]:
+    """The PR's checks, empty when GitHub has none for its head yet. `gh pr checks` reports that
+    case as an error, and its exit status says nothing about the checks under --json."""
+    try:
+        text = gh("pr", "checks", "--json", "name,workflow,bucket,state,startedAt,link")
+    except GhError as error:
+        if "no checks reported" in error.stderr:
+            return []
+        raise
+    return [Check.parse(check) for check in json.loads(text)]
+
+
+def lookup_signals(verdict: Verdict, gh: Gh, head: str, base: str, checks: Sequence[Check], now: datetime) -> list[str]:
+    """The signals that apply to a verdict. A lookup that fails leaves its error on stderr and its
+    signal silent, since none of them changes the verdict."""
+    try:
+        runs = [
+            Run.parse(run)
+            for run in json.loads(
+                gh("run", "list", "--commit", head, "--limit", "100", "--json", "databaseId,workflowName,status,conclusion,createdAt,startedAt,updatedAt,url")
+            )
+        ]
+        default = gh("repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name").strip()
+    except GhError as error:
+        gh.err.write(error.stderr)
+        return []
+
+    def on_default(*args: str) -> str | None:
+        try:
+            return gh("run", "list", "--branch", default, *args)
+        except GhError as error:
+            gh.err.write(error.stderr)
+            return None
+
+    def slow() -> list[str]:
+        lines = []
+        for name in sorted({run.workflow for run in runs if run.status in {"completed", "in_progress"}}):
+            baseline = on_default("--workflow", name, "--status", "success", "--limit", "5", "--json", "startedAt,updatedAt")
+            if baseline is None:
+                continue
+            durations = [parse_time(run["updatedAt"]) - parse_time(run["startedAt"]) for run in json.loads(baseline)]
+            if line := slow_run(name, runs, durations, default, now):
+                lines.append(line)
+        return lines
+
+    def stuck() -> list[str]:
+        lines = []
+        for run in runs:
+            if run.status != "in_progress":
+                continue
+            try:
+                jobs = parse_jobs(gh("run", "view", str(run.id), "--json", "jobs"))
+                recent = gh("run", "list", "--branch", default, "--workflow", run.workflow, "--status", "success", "--limit", "3", "--json", "databaseId")
+                past = [job for old in json.loads(recent) for job in parse_jobs(gh("run", "view", str(old["databaseId"]), "--json", "jobs"))]
+            except GhError as error:
+                gh.err.write(error.stderr)
+                continue
+            lines += slow_steps(jobs, past, default, now)
+        return lines
+
+    def shared_failures() -> list[str]:
+        lines = []
+        for name in failed_workflows(checks):
+            latest = on_default("--workflow", name, "--status", "completed", "--limit", "1", "--json", "conclusion,url")
+            if latest is not None:
+                lines += failing_on_default(name, json.loads(latest), default)
+        return lines
+
+    def reruns() -> list[str]:
+        lines = []
+        for name in failed_workflows(checks):
+            history = on_default("--workflow", name, "--limit", str(HISTORY_RUNS), "--json", "attempt,url")
+            if history is not None and (line := flaky(name, json.loads(history), default)):
+                lines.append(line)
+        return lines
+
+    def behind() -> list[str]:
+        try:
+            compare = json.loads(gh("api", f"repos/{{owner}}/{{repo}}/compare/{head}...{base}"))
+        except GhError as error:
+            gh.err.write(error.stderr)
+            return []
+        line = behind_base(compare, base)
+        return [line] if line else []
+
+    found = runs_without_checks(runs, checks)
+    match verdict:
+        case Verdict.PASS:
+            found += slow() + behind()
+        case Verdict.FAIL:
+            found += shared_failures() + reruns() + slow() + behind()
+        case Verdict.TIMEOUT:
+            found += queued_runs(runs, now) + stuck() + slow() + behind()
+        case Verdict.NONE:
+            pass
+    return found
+
+
+def plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def wait(options: Options, gh: Gh, git: Git, clock: Clock, out: TextIO) -> Exit:
+    """Poll until a state that waiting longer won't change, or the deadline; print the verdict,
+    the signals beside it, and what to do next."""
+
+    def say(*lines: str) -> None:
+        for line in lines:
+            out.write(f"{line}\n")
+
+    def signals(verdict: Verdict) -> None:
+        found = lookup_signals(verdict, gh, head, pr.base, checks, clock.now())
+        if found:
+            say("Worth a look:", *found)
+
+    unlanded = int(git.output("rev-list", "--count", "HEAD", "--not", "--remotes=origin"))
+    if unlanded:
+        say(f"HEAD has {plural(unlanded, 'commit')} that origin lacks, so no check can run on it yet. Land them with `git land`, then wait again.")
+        return Exit.UNLANDED
+    head = git.output("rev-parse", "HEAD")
+    short = git.output("rev-parse", "--short", "HEAD")
+
+    checks: list[Check] = []
+    conflicts = 0
+    start = clock.now()
+    while True:
+        elapsed = clock.now() - start
+        try:
+            pr = PullRequest.parse(json.loads(gh("pr", "view", "--json", "number,url,state,mergeable,headRefOid,baseRefName")))
+        except GhError as error:
+            if "no pull requests found" not in error.stderr:
+                raise
+            if git.is_default_branch():
+                say("No pull request: this is the default branch, which lands without one, so there are no PR checks to wait on.")
+            else:
+                say("No pull request for this branch, so there are no checks to wait on. `git land` opens one.")
+            return Exit.NO_PR
+        if pr.state != "OPEN":
+            say(f"PR #{pr.number} is {pr.state}, so there is nothing to wait on.")
+            return Exit.NO_PR
+
+        # Mergeability is only read once the PR's head is this commit, and only believed when it
+        # repeats: GitHub can report the conflict a moment after the push that resolved it. A head
+        # this clone has never seen can't be a later push from here, so it counts as GitHub not
+        # having caught up.
+        if pr.head != head and git.is_ancestor(head, pr.head):
+            moved = git.output("rev-parse", "--short", pr.head)
+            say(
+                f"PR #{pr.number}'s head moved from {short} to {moved}, so a later push superseded this wait. A land from here started its own wait, which reports on it; if nothing is waiting on that commit (a push from elsewhere, or GitHub updating the branch), pull it and run claude-wait-checks again."
+            )
+            return Exit.SUPERSEDED
+        if pr.head != head:
+            conflicts = 0
+            pending = [f"PR #{pr.number}'s head hasn't reached HEAD ({short}) yet, so GitHub hasn't registered the push."]
+        elif pr.mergeable == "CONFLICTING":
+            conflicts += 1
+            if conflicts >= 2:
+                say(
+                    f"PR #{pr.number} has merge conflicts with its base, so GitHub won't run its pull_request checks until they are resolved, however long this waits. Use the resolve-conflicts skill to merge the base branch in, then `git land` and wait again."
+                )
+                return Exit.CONFLICTS
+            pending = [f"PR #{pr.number} reports merge conflicts; looking once more, since GitHub can lag the push that resolved them."]
+        else:
+            conflicts = 0
+            checks = read_checks(gh)
+            now = clock.now()
+            if failed := describe(checks, frozenset({"fail", "cancel"}), now):
+                say(f"Checks failed on PR #{pr.number} at {short}:", *failed)
+                signals(Verdict.FAIL)
+                say("Read the failure (`gh run view <run-id> --log-failed`; the debug-gha skill covers it), fix it, and land again.")
+                return Exit.FAILED
+            if not checks:
+                if elapsed >= options.grace:
+                    branch = git.output("branch", "--show-current")
+                    say(
+                        f"No checks registered on PR #{pr.number} at {short} after {math.floor(elapsed.total_seconds())}s. The repo may run no CI for this change (path filters, or no workflows at all); `gh run list --branch {branch}` says whether anything ran."
+                    )
+                    signals(Verdict.NONE)
+                    return Exit.NO_CHECKS
+                pending = [f"No checks have registered on PR #{pr.number} yet."]
+            elif still := describe(checks, frozenset({"pending"}), now):
+                pending = [f"Still pending on PR #{pr.number} at {short}:", *still]
+            else:
+                say(f"All {len(checks)} checks passed on PR #{pr.number} at {short}.")
+                signals(Verdict.PASS)
+                return Exit.PASSED
+
+        if elapsed >= options.timeout:
+            say(*pending)
+            signals(Verdict.TIMEOUT)
+            say(
+                f"Stopped waiting after {math.floor(elapsed.total_seconds() / 60)}m. Look over the runs still going (`gh run view <run-id>`) for anything anomalous, starting with whatever is flagged above, then run claude-wait-checks in the background again."
+            )
+            return Exit.TIMEOUT
+        clock.sleep(options.interval)
+
+
+def seconds(text: str) -> timedelta:
+    """A whole, non-negative number of seconds, for argparse."""
+    if not text.isdigit():
+        raise argparse.ArgumentTypeError(f"want a whole number of seconds, not {text!r}")
+    return timedelta(seconds=int(text))
+
+
+def parse_options(argv: Sequence[str]) -> Options:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--timeout", type=seconds, default=timedelta(seconds=900), metavar="SECONDS", help="stop waiting after this long (default 900)")
+    parser.add_argument("--interval", type=seconds, default=timedelta(seconds=30), metavar="SECONDS", help="poll this often (default 30)")
+    parser.add_argument("--grace", type=seconds, default=timedelta(seconds=180), metavar="SECONDS", help="give checks this long to register (default 180)")
+    args = parser.parse_args(argv)
+    return Options(timeout=args.timeout, interval=args.interval, grace=args.grace)
+
+
+def main() -> int:
+    options = parse_options(sys.argv[1:])
+    if os.environ.get("CLAUDE_HOOK_SELFTEST"):
+        return selftest()
+    gh = Gh(execute=execute_gh, err=sys.stderr)
+    try:
+        return wait(options, gh, Git(Path.cwd()), SystemClock(), sys.stdout)
+    except GhError as error:
+        sys.stderr.write(error.stderr)
+        return Exit.FAILED
+
+
+# --- self-tests -------------------------------------------------------------------------------
+
+# A time the fake clock starts at, and one long before it, so anything measured against now from
+# `OLD` is far over its threshold.
+NOW = datetime(2026, 6, 1, tzinfo=UTC)
+T = "2026-01-01T00:00"
+OLD = "2020-01-01T00:00:00Z"
+HINT = "hint: if you need to wait for this pull request, use this instead of polling:\n    gh event listen\n"
+
+
+@dataclass(slots=True)
+class FakeClock:
+    """Starts at `NOW` and moves only when slept, so a multi-poll case runs without waiting."""
+
+    at: datetime = NOW
+
+    def now(self) -> datetime:
+        return self.at
+
+    def sleep(self, duration: timedelta) -> None:
+        self.at += duration
+
+
+def fake_gh(responses: dict[str, str]) -> Callable[[Sequence[str]], GhResult]:
+    """gh answering from `responses`, keyed by what the script asks for.
+
+    A missing `pr` reproduces `gh pr view` finding no PR, and a missing `checks` `gh pr checks`
+    finding no checks, which it reports as an error rather than an empty list. The `gh run list`
+    keys split by what the script asks for: this commit's runs (`runs`), the default branch's
+    successful runs (`baseline`), its latest completed run (`latest`), and its run history with
+    attempts (`history`). `jobs:<id>` is a run's jobs, and `compare` the base comparison. A
+    successful `pr view` or `run view` also writes a hint to stderr, as gh 2.105.0 does whenever
+    it detects an agent in the environment.
+    """
+
+    def ok(stdout: str, stderr: str = "") -> GhResult:
+        return GhResult(0, stdout, stderr)
+
+    def execute(args: Sequence[str]) -> GhResult:
+        command = " ".join(args)
+        match list(args[:2]):
+            case ["pr", "view"]:
+                if "pr" not in responses:
+                    return GhResult(1, "", 'no pull requests found for branch "work"\n')
+                return ok(responses["pr"], HINT)
+            case ["pr", "checks"]:
+                if "checks" not in responses:
+                    return GhResult(1, "", "no checks reported on the 'work' branch\n")
+                return ok(responses["checks"])
+            case ["run", "list"]:
+                if "--commit" in args:
+                    return ok(responses.get("runs", "[]"))
+                if "--status success" in command:
+                    return ok(responses.get("baseline", "[]"))
+                if "--status completed" in command:
+                    return ok(responses.get("latest", "[]"))
+                return ok(responses.get("history", "[]"))
+            case ["run", "view"]:
+                return ok(responses.get(f"jobs:{args[2]}", '{"jobs":[]}'), HINT)
+            case ["repo", "view"]:
+                return ok("main\n")
+            case ["api", _]:
+                return ok(responses.get("compare", '{"ahead_by":0,"files":[]}'))
+            case _:
+                return GhResult(1, "", f"unexpected gh {command}\n")
+
+    return execute
+
+
+def pr_json(state: str, mergeable: str, head: str) -> str:
+    return json.dumps({"number": 7, "url": "https://example.com/pull/7", "state": state, "mergeable": mergeable, "headRefOid": head, "baseRefName": "main"})
+
+
+def check_json(name: str, bucket: str, state: str) -> dict[str, str]:
+    return {"name": name, "workflow": name, "bucket": bucket, "state": state, "startedAt": "0001-01-01T00:00:00Z", "link": f"https://example.com/{name}"}
+
+
+def checks_json(*checks: dict[str, str]) -> str:
+    return json.dumps(list(checks))
+
+
+def run_json(id: int, workflow: str, status: str, conclusion: str, created: str, started: str, updated: str) -> dict[str, object]:
+    return {
+        "databaseId": id,
+        "workflowName": workflow,
+        "status": status,
+        "conclusion": conclusion,
+        "createdAt": created,
+        "startedAt": started,
+        "updatedAt": updated,
+        "url": f"https://example.com/run/{id}",
+    }
+
+
+def runs_json(*runs: dict[str, object]) -> str:
+    return json.dumps(list(runs))
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    code: int
+    out: str
+    err: str
+
+
+def selftest() -> int:
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp).resolve()
+        # A sandbox repo still reads the global gitconfig and ignore file, and git's own `GIT_*`
+        # variables would point it back at whatever clone the test runs from.
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env |= {
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "HOME": str(work),
+            "XDG_CONFIG_HOME": str(work),
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        git = Git(work / "repo", env)
+        subprocess.run(["git", "init", "-q", "--bare", str(work / "origin.git")], env=env, check=True)
+        subprocess.run(["git", "init", "-q", "-b", "work", str(git.path)], env=env, check=True)
+        git.output("commit", "-q", "--allow-empty", "-m", "one")
+        git.output("remote", "add", "origin", str(work / "origin.git"))
+        git.output("push", "-q", "origin", "work")
+        head = git.output("rev-parse", "HEAD")
+        short = git.output("rev-parse", "--short", "HEAD")
+
+        def drive(responses: dict[str, str], timeout: int = 0, interval: int = 30, grace: int = 0) -> Outcome:
+            out, err = io.StringIO(), io.StringIO()
+            options = Options(timedelta(seconds=timeout), timedelta(seconds=interval), timedelta(seconds=grace))
+            gh = Gh(execute=fake_gh(responses), err=err)
+            try:
+                code: int = wait(options, gh, git, FakeClock(), out)
+            except GhError as error:
+                err.write(error.stderr)
+                code = Exit.FAILED
+            return Outcome(int(code), out.getvalue(), err.getvalue())
+
+        def t(want: int, needle: str, responses: dict[str, str], **flags: int) -> None:
+            """By default one poll with no time left, so every non-final state reports as the
+            deadline. A needle starting with `!` asserts it is absent instead, which is how the
+            signals' silence on a normal run is pinned."""
+            got = drive(responses, **flags)
+            text = got.out + got.err
+            matched = needle[1:] not in text if needle.startswith("!") else needle in text
+            if got.code != want or not matched:
+                failures.append(f"FAIL want={want} {needle!r} :: got={got.code} {text}")
+
+        open_pr = pr_json("OPEN", "MERGEABLE", head)
+        t(0, "All 2 checks passed", {"pr": open_pr, "checks": checks_json(check_json("ci", "pass", "SUCCESS"), check_json("lint", "skipping", "SKIPPED"))})
+        t(1, "ci (FAILURE)", {"pr": open_pr, "checks": checks_json(check_json("ci", "fail", "FAILURE"), check_json("lint", "pending", "IN_PROGRESS"))})
+        t(1, "https://example.com/ci", {"pr": open_pr, "checks": checks_json(check_json("ci", "cancel", "CANCELLED"))})
+        t(4, "lint (IN_PROGRESS)", {"pr": open_pr, "checks": checks_json(check_json("ci", "pass", "SUCCESS"), check_json("lint", "pending", "IN_PROGRESS"))})
+        t(5, "No checks registered", {"pr": open_pr})
+        # A conflicting PR gets no pull_request checks at all, and GitHub can still report
+        # CONFLICTING just after the push that resolved it, so it takes two polls in a row to count.
+        conflicting = pr_json("OPEN", "CONFLICTING", head)
+        t(3, "merge conflicts", {"pr": conflicting, "checks": checks_json(check_json("ci", "pending", "IN_PROGRESS"))}, timeout=1, interval=1)
+        t(3, "resolve-conflicts", {"pr": conflicting}, timeout=1, interval=1)
+        t(4, "reports merge conflicts", {"pr": conflicting, "checks": checks_json(check_json("ci", "pending", "IN_PROGRESS"))})
+        t(4, "hasn't reached", {"pr": pr_json("OPEN", "CONFLICTING", "0000000")})
+        # GitHub computes mergeability lazily, so UNKNOWN is a state to wait through, not a verdict.
+        t(0, "passed", {"pr": pr_json("OPEN", "UNKNOWN", head), "checks": checks_json(check_json("ci", "pass", "SUCCESS"))})
+        # Checks on a head GitHub hasn't moved to `HEAD` yet belong to the previous push.
+        t(4, "hasn't reached", {"pr": pr_json("OPEN", "MERGEABLE", "0000000"), "checks": checks_json(check_json("ci", "pass", "SUCCESS"))})
+        t(6, "MERGED", {"pr": pr_json("MERGED", "UNKNOWN", head)})
+        # A PR head that descends from HEAD is a later push, whose own wait reports on it.
+        later = git.output("commit-tree", "-p", head, "-m", "two", git.output("rev-parse", "HEAD^{tree}"))
+        t(8, "superseded", {"pr": pr_json("OPEN", "MERGEABLE", later), "checks": checks_json(check_json("ci", "pass", "SUCCESS"))})
+        t(0, f"passed on PR #7 at {short}", {"pr": open_pr, "checks": checks_json(check_json("ci", "pass", "SUCCESS"))})
+        t(6, "No pull request", {})
+        # The default branch lands without a PR, so pointing at `git land` would send Claude in a circle.
+        git.output("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/work")
+        t(6, "the default branch, which lands without one", {})
+        git.output("symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+
+        # Signals.
+        passed = checks_json(check_json("ci", "pass", "SUCCESS"))
+        failed = checks_json(check_json("ci", "fail", "FAILURE"))
+        going = checks_json(check_json("ci", "pending", "IN_PROGRESS"))
+        quick = runs_json(run_json(1, "ci", "completed", "success", f"{T}:00Z", f"{T}:00Z", f"{T}:29Z"))
+        base = runs_json(
+            run_json(2, "ci", "completed", "success", f"{T}:00Z", f"{T}:00Z", f"{T}:30Z"),
+            run_json(3, "ci", "completed", "success", f"{T}:00Z", f"{T}:00Z", f"{T}:33Z"),
+            run_json(4, "ci", "completed", "success", f"{T}:00Z", f"{T}:00Z", "2026-01-01T00:01:06Z"),
+        )
+        stalled = runs_json(run_json(1, "ci", "in_progress", "", OLD, OLD, OLD))
+        t(0, "!Worth a look", {"pr": open_pr, "checks": passed, "runs": quick, "baseline": base})
+        t(
+            0,
+            "ci took 3m, slower than any of its last 3 successful runs on main (30s to 66s)",
+            {"pr": open_pr, "checks": passed, "runs": runs_json(run_json(1, "ci", "completed", "success", f"{T}:00Z", f"{T}:00Z", "2026-01-01T00:03:20Z")), "baseline": base},
+        )
+        # Too few runs on the default branch to call anything slow.
+        t(4, "!slower than", {"pr": open_pr, "checks": going, "runs": stalled, "baseline": runs_json(run_json(2, "ci", "completed", "success", f"{T}:00Z", f"{T}:00Z", f"{T}:30Z"))})
+        t(4, "ci has taken", {"pr": open_pr, "checks": going, "runs": stalled, "baseline": base})
+        t(4, "lint has been queued for", {"pr": open_pr, "checks": going, "runs": runs_json(run_json(5, "lint", "queued", "", OLD, OLD, OLD))})
+        steps_now = json.dumps(
+            {"jobs": [{"name": "build", "status": "in_progress", "url": "https://example.com/job", "steps": [{"name": "test", "status": "in_progress", "startedAt": OLD}]}]}
+        )
+        steps_then = json.dumps(
+            {
+                "jobs": [
+                    {
+                        "name": "build",
+                        "status": "completed",
+                        "steps": [{"name": "test", "status": "completed", "conclusion": "success", "startedAt": f"{T}:00Z", "completedAt": f"{T}:10Z"}],
+                    }
+                ]
+            }
+        )
+        stuck = {"pr": open_pr, "checks": going, "runs": stalled, "baseline": base, "jobs:1": steps_now, "jobs:2": steps_then}
+        t(4, 'build has been on step "test"', stuck)
+        t(4, "at most 10s", stuck)
+        # gh's hint on a successful call stays out of what the script parses (every case above
+        # would fail on it otherwise), and reaches the output once, however many calls print it:
+        # here one `pr view` and four `run view`s.
+        hints = drive(stuck).err.count("\nhint:")
+        if hints != 1:
+            failures.append(f"FAIL want the hint shown once :: got it {hints} times")
+        t(4, "It changes nothing here", {"pr": open_pr, "checks": going})
+        t(1, "ci is failing on main too", {"pr": open_pr, "checks": failed, "latest": '[{"conclusion":"failure","url":"https://example.com/main"}]'})
+        t(1, "!failing on main", {"pr": open_pr, "checks": failed, "latest": '[{"conclusion":"success","url":"https://example.com/main"}]'})
+        t(
+            1,
+            "ci needed a rerun in 1 of its last 2 runs on main",
+            {"pr": open_pr, "checks": failed, "history": '[{"attempt":1,"url":"https://example.com/a"},{"attempt":2,"url":"https://example.com/b"}]'},
+        )
+        t(1, "!rerun", {"pr": open_pr, "checks": failed, "history": '[{"attempt":1,"url":"https://example.com/a"}]'})
+        t(
+            0,
+            "lint concluded startup_failure without reporting a check",
+            {
+                "pr": open_pr,
+                "checks": passed,
+                "runs": runs_json(
+                    run_json(1, "ci", "completed", "success", f"{T}:00Z", f"{T}:00Z", f"{T}:29Z"),
+                    run_json(5, "lint", "completed", "startup_failure", f"{T}:00Z", f"{T}:00Z", f"{T}:00Z"),
+                ),
+            },
+        )
+        t(
+            0,
+            "they change .github/workflows/ci.yml:",
+            {"pr": open_pr, "checks": passed, "compare": '{"ahead_by":3,"files":[{"filename":".github/workflows/ci.yml"},{"filename":"README.md"}]}'},
+        )
+        t(0, "main has 80 commits this branch lacks", {"pr": open_pr, "checks": passed, "compare": '{"ahead_by":80,"files":[]}'})
+        t(0, "!lacks", {"pr": open_pr, "checks": passed, "compare": '{"ahead_by":3,"files":[{"filename":"README.md"}]}'})
+
+        git.output("commit", "-q", "--allow-empty", "-m", "two")
+        t(7, "1 commit", {"pr": open_pr, "checks": passed})
+
+    # Arguments are checked before anything runs, by the script as the caller runs it.
+    usage = subprocess.run([sys.executable, __file__, "--interval"], capture_output=True, text=True, env={**os.environ, "CLAUDE_HOOK_SELFTEST": ""}, check=False)
+    if usage.returncode != 2 or "usage" not in usage.stderr:
+        failures.append(f"FAIL want=2 usage :: got={usage.returncode} {usage.stderr}")
+
+    for failure in failures:
+        print(failure)
+    if not failures:
+        print(f"{Path(__file__).name}: all self-tests passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
