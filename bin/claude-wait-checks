@@ -35,6 +35,14 @@ past it. A land soon after another leaves two waits running, and the older one t
 exits as superseded rather than following the new head, so every verdict belongs to
 the commit it names and a stale one says so.
 
+Where the account has GitHub's event streams (a preview, enabled per account), it also
+listens to the PR's events with `gh event listen`, and each one cuts the current wait
+between polls short, so a verdict arrives seconds after the check that decides it
+rather than up to --interval later. The events only ever wake a poll and never decide
+anything themselves, so where the listener can't run (an account without the preview
+gets a 403, an older gh lacks the command) it exits unseen and the wait polls on its
+interval alone.
+
 Beside the verdict it looks for signs of trouble the verdict alone hides: a run slower
 than the default branch's, one queued with no runner, a step stuck far past its usual
 time, a failure the default branch shares or that has needed reruns there before, a
@@ -61,6 +69,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -121,6 +130,7 @@ class PullRequest:
     """The fields of `gh pr view` the wait decides on."""
 
     number: int
+    url: str
     state: str
     mergeable: str
     head: str
@@ -130,6 +140,7 @@ class PullRequest:
     def parse(cls, raw: dict[str, object]) -> PullRequest:
         return cls(
             number=int(str(raw["number"])),
+            url=str(raw["url"]),
             state=str(raw["state"]),
             mergeable=str(raw["mergeable"]),
             head=str(raw["headRefOid"]),
@@ -439,11 +450,59 @@ class Clock(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class SystemClock:
+    """The real clock, whose sleep ends early when `wake` is set (by `PrEvents`, on an event)."""
+
+    wake: threading.Event
+
     def now(self) -> datetime:
         return datetime.now(UTC)
 
     def sleep(self, duration: timedelta) -> None:
-        time.sleep(duration.total_seconds())
+        # Cleared before the poll that follows, so an event arriving during that poll wakes the
+        # next sleep at once rather than being lost to it.
+        self.wake.wait(duration.total_seconds())
+        self.wake.clear()
+
+
+# What can change a wait's verdict: a check suite finishing, a push, a conflict, a merge or close.
+EVENTS = ",".join(
+    f"com.github.pull_request.{name}.v1" for name in ("check_suite.status.changed", "head.changed", "merge_conflict", "state.changed")
+)
+
+
+def listen_command(timeout: timedelta) -> Callable[[str], list[str]]:
+    """`gh event listen` on a PR, bounded so a listener orphaned by a killed wait still ends."""
+    return lambda url: ["gh", "event", "listen", "--resource", url, "--event", EVENTS, "--follow", "--timeout", f"{math.ceil(timeout.total_seconds())}s"]
+
+
+@dataclass(slots=True)
+class PrEvents:
+    """Sets `wake` on every event GitHub streams for a PR, from a listener started on the first
+    `listen` and stopped by `close`.
+
+    The listener's exit is never looked at, and its stderr is discarded: an account without the
+    event streams preview gets a 403 on every run, and a listener that ends for any reason
+    leaves the sleeps to run their full interval, which is the wait without it.
+    """
+
+    wake: threading.Event
+    command: Callable[[str], Sequence[str]]
+    process: subprocess.Popen[str] | None = None
+
+    def listen(self, url: str) -> None:
+        if self.process is not None:
+            return
+        self.process = subprocess.Popen(self.command(url), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        threading.Thread(target=self.relay, args=(self.process.stdout,), daemon=True).start()
+
+    def relay(self, events: TextIO) -> None:
+        for _ in events:
+            self.wake.set()
+
+    def close(self) -> None:
+        if self.process is not None:
+            self.process.terminate()
+            self.process.wait()
 
 
 @dataclass(frozen=True, slots=True)
@@ -555,9 +614,10 @@ def plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
-def wait(options: Options, gh: Gh, git: Git, clock: Clock, out: TextIO) -> Exit:
+def wait(options: Options, gh: Gh, git: Git, clock: Clock, listen: Callable[[str], None], out: TextIO) -> Exit:
     """Poll until a state that waiting longer won't change, or the deadline; print the verdict,
-    the signals beside it, and what to do next."""
+    the signals beside it, and what to do next. `listen` is given the PR's URL on every poll that
+    finds it open, to have its events cut `clock`'s sleeps short."""
 
     def say(*lines: str) -> None:
         for line in lines:
@@ -593,6 +653,7 @@ def wait(options: Options, gh: Gh, git: Git, clock: Clock, out: TextIO) -> Exit:
         if pr.state != "OPEN":
             say(f"PR #{pr.number} is {pr.state}, so there is nothing to wait on.")
             return Exit.NO_PR
+        listen(pr.url)
 
         # Mergeability is only read once the PR's head is this commit, and only believed when it
         # repeats: GitHub can report the conflict a moment after the push that resolved it. A head
@@ -671,11 +732,15 @@ def main() -> int:
     if os.environ.get("CLAUDE_HOOK_SELFTEST"):
         return selftest()
     gh = Gh(execute=execute_gh, err=sys.stderr)
+    wake = threading.Event()
+    events = PrEvents(wake, listen_command(options.timeout + options.interval))
     try:
-        return wait(options, gh, Git(Path.cwd()), SystemClock(), sys.stdout)
+        return wait(options, gh, Git(Path.cwd()), SystemClock(wake), events.listen, sys.stdout)
     except GhError as error:
         sys.stderr.write(error.stderr)
         return Exit.FAILED
+    finally:
+        events.close()
 
 
 # --- self-tests -------------------------------------------------------------------------------
@@ -783,6 +848,34 @@ class Outcome:
     err: str
 
 
+def listener_selftests() -> list[str]:
+    """`PrEvents` waking a real `SystemClock`, with `sh` standing in for `gh event listen`: an
+    event cuts the sleep short, a listener that fails (as one without the preview does) leaves it
+    whole, and `close` ends a listener that would otherwise outlive the wait."""
+    failures = []
+
+    def sleep_with(script: str, duration: timedelta) -> tuple[float, PrEvents]:
+        wake = threading.Event()
+        events = PrEvents(wake, lambda url: ["sh", "-c", script, "sh", url])
+        events.listen("https://example.com/pull/7")
+        started = time.monotonic()
+        SystemClock(wake).sleep(duration)
+        took = time.monotonic() - started
+        events.close()
+        return took, events
+
+    took, _ = sleep_with('echo "{\\"data\\":{\\"api_url\\":\\"$1\\"}}"; exec sleep 60', timedelta(seconds=20))
+    if took > 10:
+        failures.append(f"FAIL want an event to end the sleep early :: slept {took:.1f}s")
+    took, _ = sleep_with("echo 'HTTP 403' >&2; exit 1", timedelta(seconds=1))
+    if took < 1:
+        failures.append(f"FAIL want a failed listener to leave the sleep whole :: slept {took:.1f}s")
+    _, events = sleep_with("exec sleep 60", timedelta(seconds=0))
+    if events.process is None or events.process.poll() is None:
+        failures.append("FAIL want close to end the listener")
+    return failures
+
+
 def selftest() -> int:
     failures: list[str] = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -808,12 +901,15 @@ def selftest() -> int:
         head = git.output("rev-parse", "HEAD")
         short = git.output("rev-parse", "--short", "HEAD")
 
+        listened: list[str] = []
+
         def drive(responses: dict[str, str], timeout: int = 0, interval: int = 30, grace: int = 0) -> Outcome:
             out, err = io.StringIO(), io.StringIO()
             options = Options(timedelta(seconds=timeout), timedelta(seconds=interval), timedelta(seconds=grace))
             gh = Gh(execute=fake_gh(responses), err=err)
+            listened.clear()
             try:
-                code: int = wait(options, gh, git, FakeClock(), out)
+                code: int = wait(options, gh, git, FakeClock(), listened.append, out)
             except GhError as error:
                 err.write(error.stderr)
                 code = Exit.FAILED
@@ -847,6 +943,13 @@ def selftest() -> int:
         # Checks on a head GitHub hasn't moved to `HEAD` yet belong to the previous push.
         t(4, "hasn't reached", {"pr": pr_json("OPEN", "MERGEABLE", "0000000"), "checks": checks_json(check_json("ci", "pass", "SUCCESS"))})
         t(6, "MERGED", {"pr": pr_json("MERGED", "UNKNOWN", head)})
+        # The listener follows the open PR it found, and isn't started on one there's no waiting on.
+        drive({"pr": open_pr, "checks": checks_json(check_json("ci", "pending", "IN_PROGRESS"))})
+        if listened != ["https://example.com/pull/7"]:
+            failures.append(f"FAIL want the open PR listened to :: got {listened}")
+        drive({"pr": pr_json("CLOSED", "UNKNOWN", head)})
+        if listened:
+            failures.append(f"FAIL want a closed PR not listened to :: got {listened}")
         # A PR head that descends from HEAD is a later push, whose own wait reports on it.
         later = git.output("commit-tree", "-p", head, "-m", "two", git.output("rev-parse", "HEAD^{tree}"))
         t(8, "superseded", {"pr": pr_json("OPEN", "MERGEABLE", later), "checks": checks_json(check_json("ci", "pass", "SUCCESS"))})
@@ -932,6 +1035,8 @@ def selftest() -> int:
 
         git.output("commit", "-q", "--allow-empty", "-m", "two")
         t(7, "1 commit", {"pr": open_pr, "checks": passed})
+
+    failures += listener_selftests()
 
     # Arguments are checked before anything runs, by the script as the caller runs it.
     usage = subprocess.run([sys.executable, __file__, "--interval"], capture_output=True, text=True, env={**os.environ, "CLAUDE_HOOK_SELFTEST": ""}, check=False)
