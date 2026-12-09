@@ -36,9 +36,14 @@ Take the first that applies, and say which one decided it:
 1. A target given explicitly, as an argument (`$ARGUMENTS`) or in the request.
 2. The base of this branch's open PR: `gh pr view --json baseRefName,isCrossRepository`.
    For a stacked PR this is the parent branch, not the default branch.
-3. The repository's default branch: `gh repo view --json defaultBranchRef`.
+3. The parent this branch records,
+   `git config --get branch.<branch>.gh-merge-base`
+   (`manage-worktrees new --stack-on` sets it, and `git land` opens the PR against it),
+   unless that parent's own PR has merged:
+   then the branch its PR merged into.
+4. The repository's default branch: `gh repo view --json defaultBranchRef`.
 
-With no PR, check the branch point before trusting the default branch:
+With no PR and no recorded parent, check the branch point before trusting the default branch:
 `git log --oneline --decorate origin/<default>..HEAD` showing another branch's
 tip partway down means this branch is stacked on it. Ask me which to merge
 rather than guessing.

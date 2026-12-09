@@ -18,6 +18,11 @@
 # part of the live PR body sits between the land markers, so text Josh writes outside them is never
 # touched.
 #
+# A PR targets the default branch unless the branch is stacked on another: `branch.<name>.gh-merge-base`
+# names its parent (`manage-worktrees new --stack-on` sets it, and `gh pr create` reads the same key).
+# Once the parent's own PR merges, the base follows it to the branch it merged into, as GitHub does when
+# a merged head branch is deleted, so land moves an open PR off a merged parent where GitHub didn't.
+#
 # "Unlanded" means the commits `origin` lacks (`HEAD --not --remotes=origin`): exactly what a push
 # publishes, and the range the stop hooks and `claude-git-status` count through `--state`.
 
@@ -61,7 +66,17 @@ printf '%s\n' "$*" >>"$STUB_DIR/calls"
 case "$1 $2" in
   "auth status") exit "${GH_AUTH_EXIT:-0}" ;;
   "repo view") printf '{"isFork":%s,"defaultBranchRef":{"name":"main"}}' "${GH_FORK:-false}" ;;
-  "pr list") if [[ -f "$STUB_DIR/prs.json" ]]; then cat "$STUB_DIR/prs.json"; else echo '[]'; fi ;;
+  "pr list")
+    # The branch under test's PRs come from prs.json, a parent's from prs-<head>.json.
+    head=""
+    while [[ $# -gt 0 ]]; do
+      [[ "$1" == --head ]] && head="$2"
+      shift
+    done
+    file="$STUB_DIR/prs-$head.json"
+    [[ "$head" == feature ]] && file="$STUB_DIR/prs.json"
+    if [[ -f "$file" ]]; then cat "$file"; else echo '[]'; fi
+    ;;
   "pr create" | "pr edit")
     [[ "$1 $2" == "pr create" && "${GH_CREATE_EXIT:-0}" != 0 ]] && exit "$GH_CREATE_EXIT"
     rm -f "$STUB_DIR/title" "$STUB_DIR/body"
@@ -111,7 +126,7 @@ EOF
     git -C "$clone" checkout -q -b feature
     echo feature >>"$clone/file"
     git -C "$clone" commit -q -am "feature work"
-    rm -f "$stubs/calls" "$stubs/prs.json" "$stubs/title" "$stubs/body"
+    rm -f "$stubs/calls" "$stubs"/prs*.json "$stubs/title" "$stubs/body"
     cd "$clone"
   }
 
@@ -433,6 +448,73 @@ EOF
   [[ "$(cat "$OUT" 2>/dev/null)" == "old draft" ]] || fail "old land directory: --path printed $OUT, without the old draft"
   [[ ! -e "$old" ]] || fail "old land directory: still in the git directory"
 
+  # --- a branch stacked on another: its PR targets the parent while the parent's PR is unmerged ---
+  stacked() {
+    fresh
+    git checkout -q -b parent main
+    echo parent >other
+    git add other
+    git commit -q -m parent
+    git checkout -q feature
+    git config branch.feature.gh-merge-base parent
+    draft "Stacked" "On parent."
+  }
+  stacked
+  run
+  want_exit "stacked on a parent not on origin" 1
+  want_out "stacked on a parent not on origin" "parent lands first"
+  not_pushed "stacked on a parent not on origin"
+
+  stacked
+  git push -q origin parent
+  run
+  want_exit "stacked on a parent" 0
+  called "stacked on a parent" "pr create --repo localhost/owner/repo --head feature --base parent --draft"
+
+  stacked
+  git push -q origin parent
+  printf '%s' '[{"number":5,"state":"MERGED","baseRefName":"main"},{"number":8,"state":"OPEN","baseRefName":"main"}]' >"$stubs/prs-parent.json"
+  run
+  want_exit "stacked on a parent whose name was reused after it merged" 0
+  called "stacked on a parent whose name was reused after it merged" "pr create --repo localhost/owner/repo --head feature --base parent --draft"
+
+  # --- the parent merged: the PR targets what the parent merged into, and the branch is told to merge it in ---
+  stacked
+  git -C "$workdir/case$case_number/seed" commit -q --allow-empty -m "parent, squashed"
+  git -C "$workdir/case$case_number/seed" push -q "$origin" main
+  printf '%s' '[{"number":5,"state":"MERGED","baseRefName":"main"}]' >"$stubs/prs-parent.json"
+  run
+  want_exit "stacked on a merged parent" 0
+  called "stacked on a merged parent" "pr create --repo localhost/owner/repo --head feature --base main --draft"
+  want_out "stacked on a merged parent" "merge origin/main into this branch"
+
+  stacked
+  git checkout -q -b middle parent
+  git push -q origin middle
+  git checkout -q feature
+  git config branch.feature.gh-merge-base parent
+  printf '%s' '[{"number":5,"state":"MERGED","baseRefName":"middle"}]' >"$stubs/prs-parent.json"
+  run
+  want_exit "stacked on a parent merged into another stacked branch" 0
+  called "stacked on a parent merged into another stacked branch" "pr create --repo localhost/owner/repo --head feature --base middle --draft"
+  not_called "stacked on a parent merged into another stacked branch" "pr list --repo localhost/owner/repo --head main"
+
+  # --- an open PR on a merged parent moves to what the parent merged into; one set by hand stays ---
+  stacked
+  git push -q origin parent
+  printf '%s' '[{"number":5,"state":"MERGED","baseRefName":"main"}]' >"$stubs/prs-parent.json"
+  prs '[{"number":7,"state":"OPEN","title":"Stacked","baseRefName":"parent","autoMergeRequest":null,"body":""}]'
+  run
+  want_exit "open PR on a merged parent" 0
+  called "open PR on a merged parent" "pr edit 7 --repo localhost/owner/repo --base main"
+
+  stacked
+  git push -q origin parent
+  prs '[{"number":7,"state":"OPEN","title":"Stacked","baseRefName":"elsewhere","autoMergeRequest":null,"body":""}]'
+  run
+  want_exit "open PR with a base set by hand" 0
+  not_called "open PR with a base set by hand" "pr edit 7 --repo localhost/owner/repo --base"
+
   # --- the default branch: push, open no PR ---
   fresh
   git checkout -q main
@@ -629,6 +711,26 @@ is_this_branchs() {
   return 1
 }
 
+# The branches this one's PR targets in turn, one per line, the last being its base now: the parent
+# `branch.<name>.gh-merge-base` records, or the default branch where none is, then for each parent whose
+# newest PR has merged, the branch that PR merged into. The newest rather than any, since a branch name
+# can be reused once its PR merges.
+base_chain() {
+  local repo="$1" default="$2" base merged_into parent_prs hops=0
+  base=$(git config --get "branch.$BRANCH.gh-merge-base") || base="$default"
+  echo "$base"
+  while [[ "$base" != "$default" ]]; do
+    # Each hop is a merged PR, so only merges that loop back on themselves get this far.
+    ((++hops <= 10)) || die "following $BRANCH's merged parents went past ten hops, at $base. Claude: say so and stop."
+    parent_prs=$(gh pr list --repo "$repo" --head "$base" --state all --json number,state,baseRefName --limit 20) ||
+    die "gh couldn't list $repo's pull requests. Claude: say so and stop."
+    merged_into=$(jq -r 'sort_by(-.number) | first | select(.state == "MERGED") | .baseRefName' <<<"$parent_prs")
+    [[ -n "$merged_into" ]] || return 0
+    base="$merged_into"
+    echo "$base"
+  done
+}
+
 land() {
   local allow_workflows="$1"
 
@@ -683,10 +785,12 @@ Claude: run \`git land --workflows\` now, without asking in text first. Its perm
   local opens_prs=yes
   [[ "$is_fork" == true || "$BRANCH" == "$default" ]] && opens_prs=no
 
-  local prs="[]" number="" state="" live_title="" live_body=""
+  local prs="[]" number="" state="" live_title="" live_body="" live_base="" chain="$default" base="$default"
   if [[ "$opens_prs" == yes ]]; then
+    chain=$(base_chain "$repo" "$default") || exit 1
+    base=$(tail -n 1 <<<"$chain")
     prs=$(gh pr list --repo "$repo" --head "$BRANCH" --state all \
-      --json number,state,title,body,autoMergeRequest --limit 20) ||
+      --json number,state,title,body,baseRefName,autoMergeRequest --limit 20) ||
     die "gh couldn't list $repo's pull requests. Claude: say so and stop."
     number=$(jq -r '[.[] | select(.state == "OPEN")] | sort_by(-.number) | first | .number // empty' <<<"$prs")
     if [[ -z "$number" ]]; then
@@ -702,12 +806,15 @@ Claude: run \`git land --workflows\` now, without asking in text first. Its perm
       die "auto-merge is armed on #$number, so a push would merge it once CI is green. Josh has to turn it off on the PR before this branch can land. Claude, stop here and say so."
       live_title=$(jq -r --argjson n "$number" '.[] | select(.number == $n) | .title' <<<"$prs")
       live_body=$(jq -r --argjson n "$number" '.[] | select(.number == $n) | .body' <<<"$prs")
+      live_base=$(jq -r --argjson n "$number" '.[] | select(.number == $n) | .baseRefName' <<<"$prs")
     fi
 
     if [[ -z "$number" ]]; then
       [[ -f "$DRAFT" ]] ||
       die "this branch has no PR and no draft to open one with. Claude: write the draft at $DRAFT (git land --path prints it): the title, a blank line, then the body. Then land again."
       check_draft_shape
+      git rev-parse --verify --quiet "refs/remotes/origin/$base" >/dev/null ||
+      die "this branch is stacked on $base (branch.$BRANCH.gh-merge-base), which isn't on origin, so its PR would have no base. Claude: say so and stop; $base lands first, from its own worktree."
     elif [[ -f "$DRAFT" ]] && ! cmp -s "$DRAFT" "$LANDED" 2>/dev/null; then
       check_draft_shape
     fi
@@ -738,6 +845,11 @@ $push_output"
     return
   fi
 
+  # A merged parent's commits reach its base squashed or merged, so this branch lacks them until it merges the base in.
+  if [[ "$(wc -l <<<"$chain")" -gt 1 ]] && ! git merge-base --is-ancestor "refs/remotes/origin/$base" HEAD; then
+    echo "git land: $(head -n 1 <<<"$chain"), which this branch is stacked on, has merged, so its PR targets $base, and origin/$base has commits this branch lacks. Claude: merge origin/$base into this branch (the resolve-conflicts skill), then land again."
+  fi
+
   local body_file
   body_file=$(mktemp)
   # shellcheck disable=SC2064
@@ -745,13 +857,20 @@ $push_output"
 
   if [[ -z "$number" ]]; then
     printf '%s\n%s\n%s' "$START_MARKER" "$(draft_body "$DRAFT")" "$END_MARKER" >"$body_file"
-    gh pr create --repo "$repo" --head "$BRANCH" --base "$default" --draft \
+    gh pr create --repo "$repo" --head "$BRANCH" --base "$base" --draft \
       --title "$(draft_title "$DRAFT")" --body-file "$body_file" || {
       : >"$PR_FAILED"
       die "pushed, but opening the PR failed. Claude: land again to retry."
     }
     cp "$DRAFT" "$LANDED"
     return
+  fi
+
+  # Only off a parent that merged: a base set any other way is someone's choice.
+  if [[ "$live_base" != "$base" ]] && sed '$d' <<<"$chain" | grep -qxF -- "$live_base"; then
+    gh pr edit "$number" --repo "$repo" --base "$base" ||
+    die "pushed, but moving #$number off $live_base, which has merged, to $base failed. Claude: land again to retry."
+    echo "git land: #$number targeted $live_base, which has merged, so it targets $base now."
   fi
 
   if [[ ! -f "$DRAFT" ]]; then
