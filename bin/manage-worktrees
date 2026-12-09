@@ -96,6 +96,7 @@ from without_html import body
 from without_html import button
 from without_html import datalist
 from without_html import details
+from without_html import div
 from without_html import form
 from without_html import h1
 from without_html import h2
@@ -311,6 +312,13 @@ def new(
         ),
     ] = None,
     focus: Annotated[bool, typer.Option(help="Switch to the new tab; --no-focus leaves every client where it is.")] = True,
+    stack_on: Annotated[
+        str | None,
+        typer.Option(
+            help="Local branch to create BRANCH from, recorded as its parent so its pull request targets that branch.",
+            show_default=False,
+        ),
+    ] = None,
 ) -> None:
     """Open BRANCH in a worktree beside the clone, in a new zellij tab.
 
@@ -321,6 +329,13 @@ def new(
     origin/<branch> rather than the default branch. Running this again for a
     worktree that exists opens another tab on it, and one whose directory was
     deleted outside git is pruned and checked out afresh.
+
+    --stack-on creates BRANCH from a local branch instead, again with no
+    upstream, and records it as `branch.<branch>.gh-merge-base`, the key
+    `gh pr create` reads, so `git land` opens BRANCH's pull request against
+    it until its own merges. A branch that already exists is refused unless that
+    is the parent it already records, since --stack-on can't change where it
+    started.
 
     The branch the clone itself has checked out, usually the default branch,
     opens in the clone, with no worktree, since git refuses a second checkout of
@@ -341,6 +356,8 @@ def new(
     # git's own rules for a branch name, which also refuse `..` and a leading `-`,
     # so the name cannot climb out of <repo>.worktrees/ or read as a flag below.
     branch = git(clone, "check-ref-format", "--branch", branch)
+    if stack_on is not None:
+        stack_on = git(clone, "check-ref-format", "--branch", stack_on)
     path = checkout_path(clone, branch, git(clone, "branch", "--show-current") or None)
 
     if path != clone and not path.exists():
@@ -355,10 +372,17 @@ def new(
             for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
         )
         if exists:
+            refuse_restacking(clone, branch, stack_on)
             # A branch only on origin gets a local one tracking it, by git's own DWIM.
             git(clone, "worktree", "add", path, branch)
-        else:
+        elif stack_on is None:
             git(clone, "worktree", "add", "--no-track", "-b", branch, path, f"{base}/HEAD")
+        else:
+            # refs/heads/ so a tag of the same name can't stand in for the branch.
+            git(clone, "worktree", "add", "--no-track", "-b", branch, path, f"refs/heads/{stack_on}")
+            git(clone, "config", f"branch.{branch}.gh-merge-base", stack_on)
+    else:
+        refuse_restacking(clone, branch, stack_on)
 
     with some_client_attached(os.environ["ZELLIJ_SESSION_NAME"]):
         # new-tab prints the tab's id.
@@ -381,6 +405,18 @@ def new(
             "--close-on-exit", "--",
             "bash", "-c", "pre-commit-run install || read -rsn1 -p 'pre-commit install failed; press any key to close'",
         )
+
+
+def refuse_restacking(clone: Path, branch: str, stack_on: str | None) -> None:
+    """Fail when STACK_ON asks an existing BRANCH to start from a parent other than the one it records."""
+    if stack_on is None:
+        return
+    if git(clone, "config", "--get", f"branch.{branch}.gh-merge-base", check=False) == stack_on:
+        return
+    raise fail(
+        f"{branch} exists already, so --stack-on can't choose where it starts. To have its pull request target "
+        f"{stack_on} anyway: git config branch.{branch}.gh-merge-base {stack_on}"
+    )
 
 
 def checkout_path(clone: Path, branch: str, in_clone: str | None) -> Path:
@@ -522,6 +558,8 @@ def pick(context: typer.Context) -> None:
 
     The clone's own branch, marked ◆, comes first and opens in the clone, with no worktree. The local
     branches listed are those checked out nowhere, most recent first; picking one gives it a worktree.
+    A new branch starts from the default branch, or, from the rows under it, stacked on a worktree's
+    branch, as `new --stack-on` does.
     A repository not cloned yet is `clone`'s job, which ends in this picker at the new clone's branches.
 
     Typing narrows each list to the names containing the text, ignoring case, with one the text names
@@ -544,7 +582,7 @@ def pick_and_open(start: Choosing) -> None:
     if (opening := asyncio.run(run_chooser(sections, branches, start, title="worktrees"))) is None:
         return
     typer.echo(f"opening {tab_name(opening.clone, opening.branch)}")
-    new(opening.clone, opening.branch)
+    new(opening.clone, opening.branch, stack_on=opening.stack_on)
 
 
 @app.command()
@@ -673,6 +711,15 @@ class Opening:
 
     clone: Path
     branch: str
+    stack_on: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Stacked:
+    """A new branch to create from another, as a row of the branch list offers it."""
+
+    branch: str
+    stack_on: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -774,15 +821,21 @@ def clone_rows(sections: tuple[Section, ...], query: str) -> tuple[Row[Path], ..
     return tuple(rows)
 
 
-def branch_rows(branches: Branches, query: str) -> tuple[Row[str], ...]:
-    """The branches containing QUERY: the clone's own first, marked, then each list that has any under its heading, then QUERY as a new branch unless it names one."""
+def branch_rows(branches: Branches, query: str) -> tuple[Row[str | Stacked], ...]:
+    """The branches containing QUERY: the clone's own first, marked, then each list that has any under its heading, then QUERY as a new branch unless it names one.
+
+    A new branch is offered from the default branch first, so Enter keeps doing the usual thing, then stacked
+    on each worktree's branch, every one rather than those matching QUERY, which is the new branch's name.
+    """
     in_clone = () if branches.in_clone is None else (branches.in_clone,)
-    rows: list[Row[str]] = [Option(f"◆ {branch} (the clone, no worktree)", branch) for branch in substring_matches(query, in_clone)]
+    rows: list[Row[str | Stacked]] = [Option(f"◆ {branch} (the clone, no worktree)", branch) for branch in substring_matches(query, in_clone)]
     for heading, names in (("worktrees", branches.worktrees), ("branches", branches.without_worktree)):
         if matched := substring_matches(query, names):
             rows += [Heading(heading), *(Option(branch, branch) for branch in matched)]
     if (name := query.strip()) and name not in branches.names:
         rows.append(Option(f"+ new branch {name}", name))
+        if branches.worktrees:
+            rows += [Heading("or stack it on"), *(Option(f"+ {name} on {parent}", Stacked(name, parent)) for parent in branches.worktrees)]
     return tuple(rows)
 
 
@@ -895,8 +948,10 @@ def step(
                     assert_never(unreachable)
         case ChoosingBranch(clone_search=clone_search, clone=clone, search=search):
             match navigate(search, branch_rows(branches[clone], search.query), event):
-                case Chosen(value=branch):
-                    return Finished(chosen=Opening(clone=clone, branch=branch))
+                case Chosen(value=Stacked(branch=branch, stack_on=stack_on)):
+                    return Finished(chosen=Opening(clone=clone, branch=branch, stack_on=stack_on))
+                case Chosen(value=str() as branch):
+                    return Finished(chosen=Opening(clone=clone, branch=branch, stack_on=None))
                 case Back():
                     return ChoosingClone(search=clone_search)
                 case Search() as moved:
@@ -1177,7 +1232,8 @@ def listed_clone(sections: tuple[Section, ...], text: str) -> Path | None:
 def parse_opening(headers: Mapping[str, str], fields: Mapping[str, str], sections: tuple[Section, ...]) -> Opening | Rejection:
     """What a submission of the open form asks `new` to open, or why it is refused.
 
-    The branch is checked by `new` itself, through git.
+    The branch, and the one it stacks on, are checked by `new` itself, through git. An empty
+    `stack_on` is the select's first choice, starting from the default branch.
     """
     if not same_origin(headers):
         return Rejection(HTTPStatus.FORBIDDEN, "This page only accepts submissions from itself.")
@@ -1185,7 +1241,7 @@ def parse_opening(headers: Mapping[str, str], fields: Mapping[str, str], section
         return Rejection(HTTPStatus.BAD_REQUEST, "That repository is not one of the clones listed.")
     if not (branch := fields.get("branch", "").strip()):
         return Rejection(HTTPStatus.BAD_REQUEST, "Name a branch to open.")
-    return Opening(clone=clone, branch=branch)
+    return Opening(clone=clone, branch=branch, stack_on=fields.get("stack_on", "").strip() or None)
 
 
 def parse_clone_request(headers: Mapping[str, str], fields: Mapping[str, str], sections: tuple[Section, ...]) -> Cloning | Rejection:
@@ -1354,6 +1410,7 @@ h2 { font-size: 1rem; margin: 1.5rem 0 0.5rem; }
   border: 1px solid var(--line); color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
 .sessions small { display: block; color: var(--muted); }
 .empty { color: var(--muted); }
+.choices { display: contents; }
 """
 
 # Off for every field naming a repository or a branch, which a phone would otherwise capitalize and correct.
@@ -1374,10 +1431,34 @@ def notice_element(notice: Notice) -> Element:
     )
 
 
-def branches_element(branches: Branches | None) -> Element:
-    """The branch field's suggestions, which htmx replaces whole when the repository changes."""
+def branch_choices_element(branches: Branches | None, stack_on: str | None) -> Element:
+    """The branch field's suggestions and the worktree branches a new one can stack on, which htmx replaces together when the repository changes.
+
+    The field for the branch's own name stays outside, so the swap never takes what was typed. A clone with no
+    worktrees has nothing to stack on, and shows no field for it.
+    """
     names = () if branches is None else branches.names
-    return datalist(attrs={"id": "branches"}, children=[option(attrs={"value": name}) for name in names])
+    parents = () if branches is None else branches.worktrees
+    stacking = label(
+        children=[
+            "Stack a new branch on",
+            select(
+                attrs={"name": "stack_on"},
+                children=[
+                    option(attrs={"value": ""}, children="nothing: start from the default branch"),
+                    *(option(attrs={"value": parent, "selected": parent == stack_on}, children=parent) for parent in parents),
+                ],
+            ),
+        ]
+    )
+    return div(
+        attrs={"id": "branch-choices"},
+        cls="choices",
+        children=[
+            datalist(attrs={"id": "branches"}, children=[option(attrs={"value": name}) for name in names]),
+            stacking if parents else None,
+        ],
+    )
 
 
 def sessions_element(sessions: tuple[RemoteSession, ...]) -> Element:
@@ -1435,7 +1516,7 @@ def page_element(
                 children=[
                     "Repository",
                     select(
-                        attrs={"name": "repo", "hx-get": "/branches", "hx-include": "this", "hx-target": "#branches", "hx-swap": "outerHTML"},
+                        attrs={"name": "repo", "hx-get": "/branches", "hx-include": "this", "hx-target": "#branch-choices", "hx-swap": "outerHTML"},
                         children=clones,
                     ),
                 ]
@@ -1448,7 +1529,7 @@ def page_element(
                     ),
                 ]
             ),
-            branches_element(branches),
+            branch_choices_element(branches, filled.get("stack_on")),
             button(children="Open with Claude"),
         ],
     )
@@ -1612,10 +1693,11 @@ async def show_opened(box: Box, name: str, checks: int | None) -> Response:
 
 @get("/branches", repo_query)
 async def show_branches(box: Box, repo: str | None) -> Response:
-    """The branch suggestions for REPO, which htmx swaps in when the repository changes; none for a clone not listed."""
+    """REPO's branch suggestions and branches to stack on, which htmx swaps in when the repository changes; none for a clone not listed."""
     sections = await asyncio.to_thread(box.read_sections)
     clone = listed_clone(sections, repo or "")
-    return html_response(HTTPStatus.OK, branches_element(None if clone is None else await asyncio.to_thread(box.read_branches, clone)))
+    branches = None if clone is None else await asyncio.to_thread(box.read_branches, clone)
+    return html_response(HTTPStatus.OK, branch_choices_element(branches, None))
 
 
 @post("/open", http_scope(), form_body)
@@ -1626,8 +1708,8 @@ async def open_worktree(box: Box, scope: HttpScope, fields: dict[str, str]) -> R
         match parse_opening(lowercase_headers(scope), fields, sections):
             case Rejection(status=status, message=message):
                 return await refused(box, status, message, sections, fields)
-            case Opening(clone=clone, branch=branch):
-                if error := await box.run("manage-worktrees new", opening_command(clone, branch), NEW_TIMEOUT):
+            case Opening(clone=clone, branch=branch) as opening:
+                if error := await box.run("manage-worktrees new", opening_command(opening), NEW_TIMEOUT):
                     return await refused(box, HTTPStatus.INTERNAL_SERVER_ERROR, error, sections, fields)
                 return redirect(f"/?opened={quote(tab_name(clone, branch))}", remember(clone))
             case _ as unreachable:
@@ -1650,14 +1732,18 @@ async def clone_repository(box: Box, scope: HttpScope, fields: dict[str, str]) -
                 assert_never(unreachable)
 
 
-def opening_command(clone: Path, branch: str) -> list[str]:
-    """The `new` that opens BRANCH of CLONE in a tab running Claude, named for the tab, without taking focus."""
-    name = tab_name(clone, branch)
+def opening_command(opening: Opening) -> list[str]:
+    """The `new` that opens OPENING in a tab running Claude, named for the tab, without taking focus."""
+    name = tab_name(opening.clone, opening.branch)
     # The name goes to both flags: `--name` is what the prompt box and
     # /resume show, and `--remote-control` is what the Claude app lists.
     claude = shlex.join(["claude", "--name", name, "--remote-control", name])
+    stacking = [] if opening.stack_on is None else ["--stack-on", opening.stack_on]
     # The script's own interpreter already has its dependencies, so this skips uv entirely.
-    return [sys.executable, str(Path(__file__).resolve()), "new", "--command", claude, "--no-focus", "--", str(clone), branch]
+    return [
+        sys.executable, str(Path(__file__).resolve()), "new", "--command", claude, "--no-focus", *stacking,
+        "--", str(opening.clone), opening.branch,
+    ]
 
 
 async def not_found(box: Box, scope: HttpScope) -> Response:
@@ -1741,8 +1827,8 @@ def _selftest() -> int:
                 picking = step(picking, given, sections, branches) or picking
         return picking
 
-    def opened(clone: Path, branch: str) -> Finished:
-        return Finished(chosen=Opening(clone=clone, branch=branch))
+    def opened(clone: Path, branch: str, stack_on: str | None = None) -> Finished:
+        return Finished(chosen=Opening(clone=clone, branch=branch, stack_on=stack_on))
 
     cases: list[tuple[str, bool]] = [
         ("discovery keeps only directories whose .git is a directory", discovered == (root / "clone", root / "other")),
@@ -1804,7 +1890,22 @@ def _selftest() -> int:
                 Heading("branches"),
                 Option("fixup", "fixup"),
                 Option("+ new branch fix", "fix"),
+                Heading("or stack it on"),
+                Option("+ fix on fix-tabs", Stacked("fix", "fix-tabs")),
+                Option("+ fix on wt", Stacked("fix", "wt")),
             ),
+        ),
+        (
+            "a clone with no worktrees offers a new branch with nothing to stack it on",
+            branch_rows(Branches("main", (), ("old",)), "new") == (Option("+ new branch new", "new"),),
+        ),
+        (
+            "Enter on a new name starts it from the default branch",
+            stepped(enter, "new", enter) == opened(projects / "dotfiles", "new"),
+        ),
+        (
+            "Down from a new name stacks it on a worktree's branch",
+            stepped(enter, "new", down, down, enter) == opened(projects / "dotfiles", "new", "wt"),
         ),
         (
             "a query naming a worktree exactly is not offered as new",
@@ -1964,8 +2065,22 @@ def _selftest() -> int:
         ),
         (
             "a submission from the page opens the clone and branch it names",
-            parse_opening(origin, {"repo": "/p/ray", "branch": " feat/x "}, form_sections) == Opening(projects / "ray", "feat/x"),
+            parse_opening(origin, {"repo": "/p/ray", "branch": " feat/x "}, form_sections)
+            == Opening(projects / "ray", "feat/x", stack_on=None),
         ),
+        (
+            "a submission choosing nothing to stack on starts from the default branch",
+            parse_opening(origin, {"repo": "/p/ray", "branch": "x", "stack_on": ""}, form_sections) == Opening(projects / "ray", "x", None),
+        ),
+        (
+            "a submission stacking on a branch names it",
+            parse_opening(origin, {"repo": "/p/ray", "branch": "x", "stack_on": "wt"}, form_sections) == Opening(projects / "ray", "x", "wt"),
+        ),
+        (
+            "an opening stacked on a branch passes it to new",
+            opening_command(Opening(projects / "ray", "x", "wt"))[-5:] == ["--stack-on", "wt", "--", "/p/ray", "x"],
+        ),
+        ("an opening stacked on nothing passes no --stack-on", "--stack-on" not in opening_command(Opening(projects / "ray", "x", None))),
         (
             "a submission from another origin is refused",
             parse_opening({**origin, "origin": "https://evil.exe.xyz"}, {"repo": "/p/ray", "branch": "x"}, form_sections)
@@ -2041,6 +2156,9 @@ def _selftest() -> int:
         opened_ran = list(ran)
         forged = await exchange("POST", "/open", {"repo": "/p/ray", "branch": "x"}, headers=((b"origin", b"https://evil.example"),))
         blank = await exchange("POST", "/open", {"repo": "/p/ray", "branch": " "})
+        stacked = await exchange("POST", "/open", {"repo": "/p/dotfiles", "branch": "x", "stack_on": "wt"})
+        stacked_ran = ran[-1]
+        stacked_blank = await exchange("POST", "/open", {"repo": "/p/dotfiles", "branch": " ", "stack_on": "wt"})
         cloned = await exchange("POST", "/clone", {"repository": "octo-org/new.repo_2", "root": "/w"})
         taken = await exchange("POST", "/clone", {"repository": "someone/ray", "root": "/p"})
         failing.append("fatal: could not read from remote")
@@ -2052,8 +2170,21 @@ def _selftest() -> int:
             ("the page selects the clone its cookie remembers", '<option value="/p/ray" selected>' in remembered[2]),
             (
                 "a repository's suggestions come back alone, the clone's own branch first, for htmx to swap in",
-                suggestions[2] == '<datalist id="branches"><option value="master"></option><option value="fix-tabs"></option><option value="wt"></option><option value="spike"></option></datalist>',
+                suggestions[2].startswith(
+                    '<div class="choices" id="branch-choices"><datalist id="branches"><option value="master"></option><option value="fix-tabs"></option><option value="wt"></option><option value="spike"></option></datalist>'
+                ),
             ),
+            (
+                "a repository's choices offer its worktrees' branches to stack on, after the default branch",
+                '<select name="stack_on"><option value="">nothing: start from the default branch</option><option value="fix-tabs">fix-tabs</option><option value="wt">wt</option></select>'
+                in suggestions[2],
+            ),
+            ("a clone with no worktrees has nothing to stack on", 'name="stack_on"' not in remembered[2]),
+            (
+                "opening a branch stacked on another passes it to new",
+                stacked[0] == 303 and stacked_ran[-5:] == ["--stack-on", "wt", "--", "/p/dotfiles", "x"],
+            ),
+            ("a refused stacked submission keeps what it stacked on", '<option value="wt" selected>wt</option>' in stacked_blank[2]),
             ("a poll that finds the session links it, and stops", "session_new" in polled[2] and "hx-get" not in polled[2]),
             ("a poll that does not, asks again", 'hx-get="/opened?name=r%3Ab&amp;checks=2"' in waiting[2]),
             ("a poll naming nothing is the client's error", unnamed[0] == 400),
@@ -2102,17 +2233,17 @@ def _selftest() -> int:
     screen = frames[0].text(ansi=False) if frames else ""
 
     cases += [
-        ("the app hands back what was chosen", picked(*typed("ray"), enter, *typed("x"), enter) == Opening(projects / "ray", "x")),
+        ("the app hands back what was chosen", picked(*typed("ray"), enter, *typed("x"), enter) == Opening(projects / "ray", "x", None)),
         (
             "each step's query edits at the cursor",
             picked(*typed("ra"), KeyPressed(key=Key.Home), *typed("x"), KeyPressed(key=Key.Backspace), enter, *typed("ab"), KeyPressed(key=Key.Left), *typed("-"), enter)
-            == Opening(projects / "ray", "a-b"),
+            == Opening(projects / "ray", "a-b", None),
         ),
         ("the app hands back nothing when left", picked(escape) is None),
         (
             "the app can start at a clone's branches, as it does after cloning one",
             picked(enter, start=ChoosingBranch(clone_search=EMPTY_SEARCH, clone=work / "service", search=EMPTY_SEARCH))
-            == Opening(work / "service", "Feature"),
+            == Opening(work / "service", "Feature", None),
         ),
         ("moving past the rows shown scrolls the highlight into view", "clone-20" in screen and "clone-00" not in screen),
     ]
