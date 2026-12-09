@@ -1109,8 +1109,8 @@ def serve(
     where they are. A second form clones a repository with `gh repo clone`
     under a root, after which the first form has it selected.
 
-    Both forms work without JavaScript. htmx refreshes the branch suggestions
-    when the repository changes, and waits on the page for Claude's Remote
+    Both forms work without JavaScript. htmx refreshes the branch suggestions,
+    and the worktree branches a new one can stack on, when the repository changes, and waits on the page for Claude's Remote
     Control session to connect.
 
     Meant to sit behind the exe.dev HTTPS proxy, which is private, so reaching
