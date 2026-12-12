@@ -178,7 +178,10 @@ Guidance about this repo's own files lives in `.claude/rules/`, scoped by
 `paths:` to the files it governs, rather than in this file. Every session here
 also loads the global `CLAUDE.md` and every path-less global rule, and Claude
 Code warns once the always-on total passes 150k characters, so this file keeps
-only what a session needs before it has touched anything.
+only what a session needs before it has touched anything. Guidance for a whole
+directory can instead go in a `CLAUDE.md` inside it, which Claude Code loads on
+the first Read of a file there: `bin/CLAUDE.md` says when a script there should
+be bash and when Python.
 
 ## Claude Code Output Styles
 

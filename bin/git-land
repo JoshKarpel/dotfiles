@@ -1,74 +1,711 @@
-#!/usr/bin/env bash
-# git land: push the current branch and open or update its draft pull request, and nothing else.
-#
-# The one route by which Claude publishes work. It takes no input once it starts: every check passes,
-# refuses with a message naming the next step and who takes it, or is overridden by a flag given up
-# front (`--workflows`, which is Josh's to approve). Every check is deterministic and runs the same
-# whoever invokes it; what it can't check is whether someone went around it.
-#
-# The PR description's title and body come from a draft Claude writes at `git land --path`, which
-# resolves per worktree and per branch under the XDG state directory, so it is never committed. It isn't
-# under the git directory because that is a protected path in Claude Code: no allow rule can pre-approve
-# Claude's write of the draft there, so every land would prompt. Beside it
-# land keeps the copy it last landed (`landed.md`), which is how it knows whether the draft changed,
-# and the commit it last pushed (`pushed`), which is how it knows a directory belongs to an earlier
-# branch of the same name: one whose recorded commit isn't in `HEAD`'s history. A push whose PR then
-# fails to open leaves `pr-failed` there too, until a land gets past that point, so `--state` can say
-# the branch is on origin with no PR rather than looking like a branch with nothing to land. Claude's
-# part of the live PR body sits between the land markers, so text Josh writes outside them is never
-# touched.
-#
-# A PR targets the default branch unless the branch is stacked on another: `branch.<name>.gh-merge-base`
-# names its parent (`manage-worktrees new --stack-on` sets it, and `gh pr create` reads the same key).
-# Once the parent's own PR merges, the base follows it to the branch it merged into, as GitHub does when
-# a merged head branch is deleted, so land moves an open PR off a merged parent where GitHub didn't.
-#
-# "Unlanded" means the commits `origin` lacks (`HEAD --not --remotes=origin`): exactly what a push
-# publishes, and the range the stop hooks and `claude-git-status` count through `--state`.
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""Push the current branch and open or update its draft pull request, and nothing else.
 
-set -euo pipefail
-
-usage() {
-  cat <<'EOF'
-usage: git land [--workflows]   push this branch and open or update its draft PR
-       git land --path          print the path of this branch's PR draft
-       git land --state         print this branch's land state, local only (for hooks)
+  git land [--workflows]   push this branch and open or update its draft PR
+  git land --path          print the path of this branch's PR draft
+  git land --state         print this branch's land state, local only (for hooks)
 
 The draft is a commit-message-shaped file: the PR title on the first line, a blank
 line, then the body, which is one <details> fold with a <summary> line and nothing
-outside it. --workflows lets the push carry changes to .github/workflows/
-or an action.yml, which run with the repo's secrets and token once pushed.
-EOF
-}
+outside it. --workflows lets the push carry changes to .github/workflows/ or an
+action.yml, which run with the repo's secrets and token once pushed.
 
-# CLAUDE_HOOK_SELFTEST: set this env var to run the embedded self-tests. This marker
-# line is how `claude-hook-selftests` discovers participating scripts. Every case is a
-# git state against a throwaway bare `origin`, with `gh` and `gitleaks` stubbed on PATH;
-# run these with `CLAUDE_HOOK_SELFTEST=1 git-land`.
-if [[ -n "${CLAUDE_HOOK_SELFTEST:-}" ]]; then
-  SELF=$(realpath "$0")
-  fails=0
-  workdir=$(realpath "$(mktemp -d)")
-  trap 'rm -rf "$workdir"' EXIT
-  # shellcheck disable=SC2046
-  unset $(git rev-parse --local-env-vars)
-  unset XDG_STATE_HOME
-  export GIT_CONFIG_GLOBAL=/dev/null HOME="$workdir" XDG_CONFIG_HOME="$workdir"
-  export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
-  stubs="$workdir/stubs"
-  mkdir -p "$stubs"
-  export STUB_DIR="$stubs"
+This is the one route by which Claude publishes work. It takes no input once it
+starts: every check passes, refuses with a message naming the next step and who
+takes it, or is overridden by a flag given up front (--workflows, which is Josh's to
+approve). Every check is deterministic and runs the same whoever invokes it; what it
+can't check is whether someone went around it.
 
-  # A `gh` that records every call, answers `pr list` from prs.json, and keeps the title and
-  # body of the last create or edit so cases can read what land sent.
-  cat >"$stubs/gh" <<'EOF'
-#!/usr/bin/env bash
+The draft lives at `git land --path`, which resolves per worktree and per branch
+under the XDG state directory, so it is never committed. It isn't under the git
+directory because that is a protected path in Claude Code: no allow rule can
+pre-approve Claude's write of the draft there, so every land would prompt. Beside it
+land keeps the copy it last landed (landed.md), which is how it knows whether the
+draft changed, and the commit it last pushed (pushed), which is how it knows a
+directory belongs to an earlier branch of the same name: one whose recorded commit
+isn't in HEAD's history. A push whose PR then fails to open leaves pr-failed there
+too, until a land gets past that point, so --state can say the branch is on origin
+with no PR rather than looking like a branch with nothing to land. Claude's part of
+the live PR body sits between the land markers, so text Josh writes outside them is
+never touched.
+
+A PR targets the default branch unless the branch is stacked on another:
+branch.<name>.gh-merge-base names its parent (`manage-worktrees new --stack-on` sets
+it, and `gh pr create` reads the same key). Once the parent's own PR merges, the base
+follows it to the branch it merged into, as GitHub does when a merged head branch is
+deleted, so land moves an open PR off a merged parent where GitHub didn't.
+
+"Unlanded" means the commits origin lacks (HEAD --not --remotes=origin): exactly what
+a push publishes, and the range the stop hooks and claude-git-status count through
+--state.
+"""
+
+from __future__ import annotations
+
+# CLAUDE_HOOK_SELFTEST: set this env var to run the embedded self-tests (`selftest`): the pure
+# functions directly, then every land path as a git state against a throwaway bare origin, with
+# `gh` and `gitleaks` stubbed on PATH. This marker line is how `claude-hook-selftests` discovers
+# participating scripts.
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+START_MARKER = "<!-- land:start -->"
+END_MARKER = "<!-- land:end -->"
+CI_FILE = re.compile(r"^\.github/workflows/|(^|/)action\.ya?ml$")
+REJECTED_AS_BEHIND = re.compile(r"non-fast-forward|fetch first|\[rejected\]")
+FOLD_OPEN = re.compile(r"<details( open)?>")
+SUMMARY = re.compile(r"<summary>.*</summary>")
+# Each hop of a stack's base chain is a merged PR, so only merges that loop back on themselves get this far.
+MAX_HOPS = 10
+
+
+class Refused(Exception):
+    """A land that stops, carrying the message that says why and who takes the next step."""
+
+
+# --- the core: pure functions over the draft, the PR body, and the remote ----------------------
+
+
+def repo_from_url(url: str) -> str | None:
+    """`<host>/<owner>/<repo>` from a remote URL: https, `ssh://`, scp-style `user@host:owner/repo`,
+    or a local path (host `localhost`, which no `gh` reads, so land refuses there rather than
+    guessing). None where the URL has no owner and repo to read."""
+    if "://" in url:
+        rest = url.split("://", 1)[1].split("@", 1)[-1]
+        host = rest.split("/", 1)[0].split(":", 1)[0]
+        path = rest.split("/", 1)[-1]
+    elif url.startswith("/"):
+        host, path = "localhost", url
+    elif ":" in url:
+        rest = url.split("@", 1)[-1]
+        host, path = rest.split(":", 1)[0], rest.split(":", 1)[-1]
+    else:
+        return None
+    path = path.removesuffix("/").removesuffix(".git")
+    repo = path.rsplit("/", 1)[-1]
+    owner = path.rsplit("/", 1)[0].rsplit("/", 1)[-1]
+    if not (host and owner and repo) or owner == path:
+        return None
+    return f"{host}/{owner}/{repo}"
+
+
+def draft_title(text: str) -> str:
+    """The draft's first line."""
+    return text.split("\n", 1)[0]
+
+
+def draft_body(text: str) -> str:
+    """The draft from its third line on, without trailing newlines; the second is the blank one."""
+    parts = text.split("\n", 2)
+    return parts[2].rstrip("\n") if len(parts) == 3 else ""
+
+
+def fold_problem(body: str) -> str | None:
+    """Why a draft's body isn't a single `<details>` fold, or None where it is. Only a tag alone on
+    its line opens or closes a fold, so a `</details>` quoted inline in the prose doesn't end it."""
+    lines = [line.rstrip(" \t") for line in body.replace("\r", "").split("\n")]
+    lines = [line for line in lines if line]
+    if not lines or not FOLD_OPEN.fullmatch(lines[0]):
+        return "has text before its <details> fold"
+    if len(lines) < 2 or not SUMMARY.fullmatch(lines[1]):
+        return "has no <summary> line right after <details>"
+    if lines[-1] != "</details>":
+        return "has text after its </details>, or never closes the fold"
+    depth = 0
+    for i, line in enumerate(lines):
+        if FOLD_OPEN.fullmatch(line):
+            depth += 1
+        elif line == "</details>":
+            depth -= 1
+        if depth == 0 and i < len(lines) - 1:
+            return "has text between two folds, outside both"
+    return "has unbalanced <details> tags" if depth != 0 else None
+
+
+def draft_problem(text: str) -> str | None:
+    """What is wrong with a draft's shape, phrased to follow "the draft at <path>", or None."""
+    lines = text.split("\n")
+    if not draft_title(text):
+        return "has no title. Claude: put the PR title on its first line, then land again."
+    if len(lines) > 1 and lines[1]:
+        return "needs a blank line after the title, like a commit message. Claude: fix it, then land again."
+    body = draft_body(text)
+    if not body.strip():
+        return "has no body. Claude: write the body under the blank line, then land again."
+    if problem := fold_problem(body):
+        return (
+            f"{problem}. Its body is one `<details>` fold, opened by a `<summary>` naming your model, with everything you write inside it, "
+            "closing keywords (`Closes #12`) included: the land section outside the fold is Josh's to leave empty. "
+            "Claude: move that text into the fold, then land again."
+        )
+    return None
+
+
+def section(body: str) -> str:
+    """The draft's body as it sits in the PR description, between the land markers."""
+    return f"{START_MARKER}\n{body}\n{END_MARKER}"
+
+
+def merge_body(live: str, marked: str) -> str:
+    """The live body with the text between the land markers replaced by `marked`, or with `marked`
+    appended where the body has no markers. Carriage returns, which GitHub's web editor writes, are
+    ignored when finding the markers and kept everywhere else. Trailing newlines are dropped first,
+    since the merged body ends in one and keeping the live body's would add a line every land."""
+    live = live.rstrip("\n")
+    lines = live.split("\n")
+    bare = [line.removesuffix("\r") for line in lines]
+    if START_MARKER not in bare or END_MARKER not in bare:
+        return f"{live}\n\n{marked}\n" if live else f"{marked}\n"
+    merged = []
+    skipping = done = False
+    for line, line_bare in zip(lines, bare, strict=True):
+        if line_bare == START_MARKER and not done:
+            merged.append(marked)
+            skipping = True
+        elif skipping and line_bare == END_MARKER:
+            skipping = False
+            done = True
+        elif not skipping:
+            merged.append(line)
+    return "".join(f"{line}\n" for line in merged)
+
+
+def marked_text(live: str) -> str:
+    """The text between the land markers in a live body, or the whole body where it has none,
+    without carriage returns or trailing newlines."""
+    lines = live.replace("\r", "").split("\n")
+    if START_MARKER not in lines:
+        return "\n".join(lines).rstrip("\n")
+    inside: list[str] = []
+    is_inside = False
+    for line in lines:
+        if line == END_MARKER:
+            break
+        if is_inside:
+            inside.append(line)
+        if line == START_MARKER:
+            is_inside = True
+    return "\n".join(inside).rstrip("\n")
+
+
+def workflow_files(names: Sequence[str]) -> list[str]:
+    """The files among `names` that GitHub runs with the repo's secrets and token as soon as
+    they're pushed, which land pushes only with --workflows."""
+    return sorted({name for name in names if CI_FILE.search(name)})
+
+
+@dataclass(frozen=True, slots=True)
+class PullRequest:
+    """One of this branch's PRs, as `gh pr list --json number,state,title,body,baseRefName,autoMergeRequest` gives it."""
+
+    number: int
+    state: str
+    title: str
+    body: str
+    base: str
+    has_auto_merge: bool
+
+    @classmethod
+    def from_json(cls, record: dict[str, object]) -> PullRequest:
+        return cls(
+            number=int(str(record["number"])),
+            state=str(record["state"]),
+            title=str(record["title"]),
+            body=str(record["body"] or ""),
+            base=str(record["baseRefName"]),
+            has_auto_merge=record["autoMergeRequest"] is not None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ParentPullRequest:
+    """A PR of the branch this one is stacked on, as `gh pr list --json number,state,baseRefName` gives it."""
+
+    number: int
+    state: str
+    base: str
+
+    @classmethod
+    def from_json(cls, record: dict[str, object]) -> ParentPullRequest:
+        return cls(number=int(str(record["number"])), state=str(record["state"]), base=str(record["baseRefName"]))
+
+
+@dataclass(frozen=True, slots=True)
+class LandState:
+    """What `--state` prints, one `key=value` line per field, for the hooks and the status line."""
+
+    path: Path
+    draft: bool
+    landed: bool
+    stale: bool
+    draft_changed: bool
+    unlanded: int
+    workflows: bool
+    pr_failed: bool
+    default: str  # yes, no, or unknown where origin has no HEAD
+
+    def render(self) -> str:
+        def yes(flag: bool) -> str:
+            return "yes" if flag else "no"
+
+        return (
+            f"path={self.path}\ndraft={yes(self.draft)}\nlanded={yes(self.landed)}\nstale={yes(self.stale)}\n"
+            f"draft_changed={yes(self.draft_changed)}\nunlanded={self.unlanded}\nworkflows={yes(self.workflows)}\n"
+            f"pr_failed={yes(self.pr_failed)}\ndefault={self.default}\n"
+        )
+
+
+# --- the shell: git, gh, and the land directory ------------------------------------------------
+
+
+class GitFailed(Exception):
+    """A git command land relied on failing, which no refusal anticipates."""
+
+
+@dataclass(frozen=True, slots=True)
+class Git:
+    """The worktree being landed, every command run from its toplevel."""
+
+    top: Path
+
+    def run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", str(self.top), *args], capture_output=True, text=True, check=False)
+
+    def output(self, *args: str) -> str:
+        done = self.run(*args)
+        if done.returncode != 0:
+            raise GitFailed(f"git {' '.join(args)} failed:\n{done.stderr}")
+        return done.stdout.strip()
+
+    def succeeds(self, *args: str) -> bool:
+        return self.run(*args).returncode == 0
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        """False too when either is a commit this clone has never seen."""
+        return self.succeeds("merge-base", "--is-ancestor", ancestor, descendant)
+
+    def unlanded_count(self) -> int:
+        return int(self.output("rev-list", "--count", "HEAD", "--not", "--remotes=origin"))
+
+    def unlanded_workflow_files(self) -> list[str]:
+        return workflow_files(self.output("log", "--format=", "--name-only", "HEAD", "--not", "--remotes=origin").splitlines())
+
+
+def gh(*args: str) -> subprocess.CompletedProcess[str]:
+    """Runs gh with its output captured. Its stderr is shown only when it fails: on success, under
+    an agent, gh 2.105.0 writes a hint there that land has no use for."""
+    done = subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        sys.stderr.write(done.stderr)
+    return done
+
+
+@dataclass(frozen=True, slots=True)
+class LandDir:
+    """Where land keeps a branch's draft and what it last landed and pushed."""
+
+    path: Path
+
+    @property
+    def draft(self) -> Path:
+        return self.path / "pr.md"
+
+    @property
+    def landed(self) -> Path:
+        return self.path / "landed.md"
+
+    @property
+    def pushed(self) -> Path:
+        return self.path / "pushed"
+
+    @property
+    def pr_failed(self) -> Path:
+        return self.path / "pr-failed"
+
+    @property
+    def old(self) -> Path:
+        return self.path.with_name(f"{self.path.name}.old")
+
+    def read(self, path: Path) -> str:
+        """A file here as UTF-8, byte for byte: `Path.read_text` would turn carriage returns into
+        newlines, so a draft would land as something other than what was written."""
+        return path.read_bytes().decode()
+
+    def is_draft_landed(self) -> bool:
+        """Whether the draft is byte for byte what was last landed; False where either is missing."""
+        return self.draft.is_file() and self.landed.is_file() and self.draft.read_bytes() == self.landed.read_bytes()
+
+
+@dataclass(frozen=True, slots=True)
+class Branch:
+    """The branch being landed, in the worktree `git` runs in."""
+
+    git: Git
+    name: str
+    land_dir: LandDir
+
+    def is_stale(self) -> bool:
+        """The land directory belongs to an earlier branch of this name when the commit it last
+        pushed isn't in HEAD's history (or no longer exists at all)."""
+        pushed = self.land_dir.pushed
+        return pushed.is_file() and not self.git.is_ancestor(pushed.read_text().strip(), "HEAD")
+
+    def move_aside(self) -> None:
+        old = self.land_dir.old
+        if old.is_dir() and not old.is_symlink():
+            shutil.rmtree(old)
+        else:
+            old.unlink(missing_ok=True)
+        self.land_dir.path.rename(old)
+
+    def default_state(self) -> str:
+        """Whether this is the default branch, from refs/remotes/origin/HEAD (local, unlike the
+        `gh repo view` land itself asks): `unknown` where origin has no HEAD. Every consumer acts
+        only on `no`, since unlanded commits on the default branch are Josh's to publish."""
+        done = self.git.run("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+        if done.returncode != 0:
+            return "unknown"
+        return "yes" if self.name == done.stdout.strip().removeprefix("origin/") else "no"
+
+    def state(self) -> LandState:
+        land_dir = self.land_dir
+        unlanded = self.git.unlanded_count()
+        stale = self.is_stale()
+        pr_failed = not stale and land_dir.pr_failed.is_file()
+        landed = not stale and not pr_failed and land_dir.pushed.is_file()
+        has_draft = land_dir.draft.is_file()
+        return LandState(
+            path=land_dir.draft,
+            draft=has_draft,
+            landed=landed,
+            stale=stale,
+            draft_changed=has_draft and not (landed and land_dir.is_draft_landed()),
+            unlanded=unlanded,
+            # Every stop reads this state several times, and listing the files diffs each unlanded commit.
+            workflows=unlanded > 0 and bool(self.git.unlanded_workflow_files()),
+            pr_failed=pr_failed,
+            default=self.default_state(),
+        )
+
+
+def resolve() -> Branch | None:
+    """The branch to land from the working directory's worktree, or None where there is none: not
+    in a repo, not on a branch, no commits, or no origin."""
+    toplevel = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False)
+    if toplevel.returncode != 0:
+        return None
+    git = Git(Path(toplevel.stdout.strip()))
+    symbolic = git.run("symbolic-ref", "--quiet", "--short", "HEAD")
+    if symbolic.returncode != 0 or not git.succeeds("rev-parse", "--quiet", "--verify", "HEAD") or not git.succeeds("remote", "get-url", "origin"):
+        return None
+    name = symbolic.stdout.strip()
+    # Outside the git directory, because Claude Code treats everything under `.git/` as a protected
+    # path whose writes no allow rule or hook can pre-approve, so a draft there prompts on every write
+    # in manual mode. Keyed by the worktree's path, so each worktree keeps its own.
+    state_home = os.environ.get("XDG_STATE_HOME") or f"{Path.home()}/.local/state"
+    land_dir = LandDir(Path(f"{state_home}/git-land{git.top}/{name}"))
+    # TODO: delete once no worktree's land directory predates the move out of the git directory.
+    legacy = Path(git.output("rev-parse", "--git-path", f"land/{name}"))
+    if not legacy.is_absolute():
+        legacy = git.top / legacy
+    if legacy.is_dir() and not land_dir.path.exists():
+        land_dir.path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(legacy, land_dir.path)
+    return Branch(git, name, land_dir)
+
+
+def is_this_branchs(git: Git, number: int, default: str) -> bool:
+    """Whether PR `number` is this branch's: its head, which GitHub keeps at refs/pull/<n>/head
+    after the branch is deleted, shares a commit with HEAD that the default branch lacks. Asking
+    whether the head is in HEAD's history instead would misread a PR whose last commit came from
+    pre-commit.ci or another machine and was never pulled here."""
+    if not git.succeeds("fetch", "--quiet", "origin", f"refs/pull/{number}/head"):
+        return False
+    head = git.output("rev-parse", "FETCH_HEAD")
+    bases = git.run("merge-base", "--all", head, "HEAD").stdout.split()
+    return any(not git.is_ancestor(base, f"refs/remotes/origin/{default}") for base in bases)
+
+
+def base_chain(branch: Branch, repo: str, default: str) -> list[str]:
+    """The branches this one's PR targets in turn, the last being its base now: the parent
+    branch.<name>.gh-merge-base records, or the default branch where none is, then for each parent
+    whose newest PR has merged, the branch that PR merged into. The newest rather than any, since a
+    branch name can be reused once its PR merges."""
+    configured = branch.git.run("config", "--get", f"branch.{branch.name}.gh-merge-base")
+    chain = [configured.stdout.strip() if configured.returncode == 0 else default]
+    while chain[-1] != default:
+        if len(chain) > MAX_HOPS:
+            raise Refused(f"following {branch.name}'s merged parents went past ten hops, at {chain[-1]}. Claude: say so and stop.")
+        listed = gh("pr", "list", "--repo", repo, "--head", chain[-1], "--state", "all", "--json", "number,state,baseRefName", "--limit", "20")
+        if listed.returncode != 0:
+            raise Refused(f"gh couldn't list {repo}'s pull requests. Claude: say so and stop.")
+        newest = max((ParentPullRequest.from_json(record) for record in json.loads(listed.stdout)), key=lambda pr: pr.number, default=None)
+        if newest is None or newest.state != "MERGED" or not newest.base:
+            break
+        chain.append(newest.base)
+    return chain
+
+
+def check_draft(land_dir: LandDir) -> None:
+    if problem := draft_problem(land_dir.read(land_dir.draft)):
+        raise Refused(f"the draft at {land_dir.draft} {problem}")
+
+
+def scan_unlanded(branch: Branch, allows_workflows: bool) -> None:
+    """Refuse unlanded commits that carry a secret, or that change workflow files without --workflows."""
+    if shutil.which("gitleaks") is None:
+        raise Refused("gitleaks isn't installed, so the unlanded commits can't be scanned. Josh installs it (mise install gitleaks). Claude, stop here and say so.")
+    scan = subprocess.run(
+        ["gitleaks", "git", "--log-opts=HEAD --not --remotes=origin", "--redact", "--no-banner", "--no-color", "--verbose", str(branch.git.top)],
+        cwd=branch.git.top,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        # A finding's line is quoted from the scanned file, which needn't be UTF-8.
+        errors="replace",
+        check=False,
+    )
+    if scan.returncode != 0:
+        raise Refused(
+            f"gitleaks flagged the unlanded commits, so nothing was pushed:\n\n{scan.stdout.rstrip()}\n\n"
+            "Claude: stop and tell Josh. Removing a secret means rewriting those commits, which is Josh's call; "
+            "a false positive takes a gitleaks:allow comment or a .gitleaksignore entry, also Josh's."
+        )
+    workflows = branch.git.unlanded_workflow_files()
+    if workflows and not allows_workflows:
+        listed = "\n".join(workflows)
+        raise Refused(
+            f"the unlanded commits change files GitHub runs with the repo's secrets and token as soon as they're pushed:\n\n{listed}\n\n"
+            "Claude: run `git land --workflows` now, without asking in text first. Its permission prompt is where Josh approves it."
+        )
+
+
+def push(branch: Branch) -> None:
+    pushed = subprocess.run(["git", "-C", str(branch.git.top), "push", "-u", "origin", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+    output = pushed.stdout.rstrip("\n")
+    if pushed.returncode != 0:
+        if REJECTED_AS_BEHIND.search(output):
+            raise Refused(
+                "rejected as non-fast-forward: the branch on origin has commits this one lacks (a pre-commit.ci autofix, an \"Update branch\", another machine). "
+                f"Claude: run `git pull --ff`, then land again.\n\n{output}"
+            )
+        raise Refused(f"git push failed. Claude: say so and stop.\n\n{output}")
+    land_dir = branch.land_dir
+    land_dir.path.mkdir(parents=True, exist_ok=True)
+    print(output)
+    land_dir.pushed.write_text(f"{branch.git.output('rev-parse', 'HEAD')}\n")
+    land_dir.pr_failed.unlink(missing_ok=True)
+
+
+def land(branch: Branch, allows_workflows: bool) -> None:
+    git, land_dir = branch.git, branch.land_dir
+    if branch.is_stale():
+        branch.move_aside()
+        raise Refused(
+            f"the land directory for {branch.name} was left by an earlier branch of the same name, so its draft may describe that branch. "
+            f"It's moved to {land_dir.old}. Claude: write this branch's draft at {land_dir.draft} (git land --path), then land again."
+        )
+    if not git.succeeds("diff", "--quiet", "HEAD", "--"):
+        raise Refused("tracked files have uncommitted changes, and what lands is the commits. Claude: commit them (or say why not), then land again.")
+
+    url = git.output("remote", "get-url", "--push", "origin")
+    repo = repo_from_url(url)
+    if repo is None:
+        raise Refused(f"can't read <host>/<owner>/<repo> from origin's push URL ({url}). Josh pushes by hand here. Claude, stop here and say so.")
+    host = repo.split("/", 1)[0]
+    if shutil.which("gh") is None or subprocess.run(["gh", "auth", "status", "--hostname", host], capture_output=True, check=False).returncode != 0:
+        raise Refused(f"gh can't read {host}, so land can't check for an armed auto-merge or open the PR. Josh pushes by hand here. Claude, stop here and say so.")
+    if not git.succeeds("fetch", "--quiet", "origin"):
+        raise Refused("git fetch origin failed. Claude: say so and stop; Josh checks the remote.")
+    if git.unlanded_count() > 0:
+        scan_unlanded(branch, allows_workflows)
+
+    viewed = gh("repo", "view", repo, "--json", "isFork,defaultBranchRef")
+    if viewed.returncode != 0:
+        raise Refused(f"gh couldn't read {repo}. Claude: say so and stop.")
+    meta = json.loads(viewed.stdout)
+    is_fork = bool(meta["isFork"])
+    if not meta["defaultBranchRef"]:
+        raise Refused(f"{repo} has no default branch yet, so a PR would have nothing to target. Josh pushes the first branch by hand. Claude, stop here and say so.")
+    default = str(meta["defaultBranchRef"]["name"])
+
+    if is_fork or branch.name == default:
+        push(branch)
+        if is_fork:
+            print(f"git land: pushed {branch.name} to origin, a fork. Josh opens the upstream PR himself.")
+        else:
+            print(f"git land: pushed {branch.name}, the default branch, so there is no PR to open.")
+        return
+
+    chain = base_chain(branch, repo, default)
+    base = chain[-1]
+    listed = gh("pr", "list", "--repo", repo, "--head", branch.name, "--state", "all", "--json", "number,state,title,body,baseRefName,autoMergeRequest", "--limit", "20")
+    if listed.returncode != 0:
+        raise Refused(f"gh couldn't list {repo}'s pull requests. Claude: say so and stop.")
+    prs = sorted((PullRequest.from_json(record) for record in json.loads(listed.stdout)), key=lambda pr: -pr.number)
+    pr = next((pr for pr in prs if pr.state == "OPEN"), None)
+    if pr is None:
+        for closed in prs:
+            if is_this_branchs(git, closed.number, default):
+                raise Refused(
+                    f"#{closed.number} is {closed.state.lower()}, and it's this branch's, so commits pushed here land nowhere. "
+                    "Claude: stop and say so; Josh decides whether this work gets a new branch."
+                )
+        if not land_dir.draft.is_file():
+            raise Refused(
+                f"this branch has no PR and no draft to open one with. Claude: write the draft at {land_dir.draft} (git land --path prints it): "
+                "the title, a blank line, then the body. Then land again."
+            )
+        check_draft(land_dir)
+        if not git.succeeds("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base}"):
+            raise Refused(
+                f"this branch is stacked on {base} (branch.{branch.name}.gh-merge-base), which isn't on origin, so its PR would have no base. "
+                f"Claude: say so and stop; {base} lands first, from its own worktree."
+            )
+    else:
+        if pr.has_auto_merge:
+            raise Refused(
+                f"auto-merge is armed on #{pr.number}, so a push would merge it once CI is green. "
+                "Josh has to turn it off on the PR before this branch can land. Claude, stop here and say so."
+            )
+        if land_dir.draft.is_file() and not land_dir.is_draft_landed():
+            check_draft(land_dir)
+
+    push(branch)
+
+    # A merged parent's commits reach its base squashed or merged, so this branch lacks them until it merges the base in.
+    if len(chain) > 1 and not git.is_ancestor(f"refs/remotes/origin/{base}", "HEAD"):
+        print(
+            f"git land: {chain[0]}, which this branch is stacked on, has merged, so its PR targets {base}, and origin/{base} has commits this branch lacks. "
+            f"Claude: merge origin/{base} into this branch (the resolve-conflicts skill), then land again."
+        )
+
+    if pr is None:
+        open_pr(branch, repo, base)
+    else:
+        update_pr(branch, repo, pr, chain)
+
+
+def edit_pr(number: int, repo: str, body: str, title: str | None) -> bool:
+    """`gh pr edit` with `body` through a file, and `title` where it changed; whether it succeeded."""
+    with tempfile.TemporaryDirectory() as scratch:
+        body_file = Path(scratch) / "body.md"
+        body_file.write_text(body)
+        args = ["pr", "edit", str(number), "--repo", repo, "--body-file", str(body_file)]
+        if title is not None:
+            args += ["--title", title]
+        edited = gh(*args)
+    print(edited.stdout, end="")
+    return edited.returncode == 0
+
+
+def open_pr(branch: Branch, repo: str, base: str) -> None:
+    land_dir = branch.land_dir
+    draft = land_dir.read(land_dir.draft)
+    with tempfile.TemporaryDirectory() as scratch:
+        body_file = Path(scratch) / "body.md"
+        body_file.write_text(section(draft_body(draft)))
+        created = gh("pr", "create", "--repo", repo, "--head", branch.name, "--base", base, "--draft", "--title", draft_title(draft), "--body-file", str(body_file))
+    print(created.stdout, end="")
+    if created.returncode != 0:
+        land_dir.pr_failed.touch()
+        raise Refused("pushed, but opening the PR failed. Claude: land again to retry.")
+    shutil.copyfile(land_dir.draft, land_dir.landed)
+
+
+def update_pr(branch: Branch, repo: str, pr: PullRequest, chain: list[str]) -> None:
+    land_dir, base = branch.land_dir, chain[-1]
+    # Only off a parent that merged: a base set any other way is someone's choice.
+    if pr.base != base and pr.base in chain[:-1]:
+        moved = gh("pr", "edit", str(pr.number), "--repo", repo, "--base", base)
+        if moved.returncode != 0:
+            raise Refused(f"pushed, but moving #{pr.number} off {pr.base}, which has merged, to {base} failed. Claude: land again to retry.")
+        print(f"git land: #{pr.number} targeted {pr.base}, which has merged, so it targets {base} now.")
+
+    if not land_dir.draft.is_file():
+        land_dir.draft.write_text(f"{pr.title}\n\n{marked_text(pr.body)}\n")
+        shutil.copyfile(land_dir.draft, land_dir.landed)
+        print(
+            f"git land: pushed to #{pr.number}, which has no local draft here, so its current text is now the draft at {land_dir.draft}. "
+            "Claude: edit it there when the PR's description should change; the next land carries it."
+        )
+        return
+    if land_dir.is_draft_landed():
+        print(f"git land: pushed to #{pr.number}; its description is unchanged.")
+        return
+
+    draft = land_dir.read(land_dir.draft)
+    title = draft_title(draft)
+    changed_title = None if land_dir.landed.is_file() and draft_title(land_dir.read(land_dir.landed)) == title else title
+    if not edit_pr(pr.number, repo, merge_body(pr.body, section(draft_body(draft))), changed_title):
+        raise Refused(f"pushed, but updating #{pr.number}'s description failed. Claude: land again to retry.")
+    shutil.copyfile(land_dir.draft, land_dir.landed)
+    print(f"git land: pushed to #{pr.number} and updated its description from the draft.")
+
+
+def parse_args(argv: Sequence[str]) -> argparse.Namespace:
+    # No abbreviations: `--workflow` passing as `--workflows` would get past the permission rule that
+    # asks Josh before a land carries workflow files, which matches the flag's full spelling.
+    parser = argparse.ArgumentParser(prog="git land", allow_abbrev=False, usage="git land [--workflows | --path | --state]", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    form = parser.add_mutually_exclusive_group()
+    form.add_argument("--workflows", action="store_true", help="let the push carry changes to workflow files")
+    form.add_argument("--path", action="store_true", help="print the path of this branch's PR draft")
+    form.add_argument("--state", action="store_true", help="print this branch's land state, local only")
+    return parser.parse_args(argv)
+
+
+def main() -> int:
+    args = parse_args(sys.argv[1:])
+    if os.environ.get("CLAUDE_HOOK_SELFTEST"):
+        return selftest()
+    try:
+        branch = resolve()
+        if args.state:
+            # Silent where there's nothing to land: the hooks and status line read that as "no state".
+            if branch is None:
+                return 1
+            print(branch.state().render(), end="")
+            return 0
+        if branch is None:
+            raise Refused("nothing to land here: not on a branch with commits in a repo with an origin.")
+        if args.path:
+            if branch.is_stale():
+                branch.move_aside()
+                print(f"git land: moved {branch.land_dir.path}, left by an earlier branch of the same name, to {branch.land_dir.old}.", file=sys.stderr)
+            branch.land_dir.path.mkdir(parents=True, exist_ok=True)
+            print(branch.land_dir.draft)
+            return 0
+        land(branch, allows_workflows=args.workflows)
+    except (Refused, GitFailed) as error:
+        print(f"git land: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+# --- self-tests -------------------------------------------------------------------------------
+
+# A `gh` that records every call, answers `pr list` from prs.json (a parent's PRs from
+# prs-<head>.json), and keeps the title and body of the last create or edit so cases can read what
+# land sent.
+GH_STUB = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >>"$STUB_DIR/calls"
 case "$1 $2" in
   "auth status") exit "${GH_AUTH_EXIT:-0}" ;;
   "repo view") printf '{"isFork":%s,"defaultBranchRef":{"name":"main"}}' "${GH_FORK:-false}" ;;
   "pr list")
-    # The branch under test's PRs come from prs.json, a parent's from prs-<head>.json.
     head=""
     while [[ $# -gt 0 ]]; do
       [[ "$1" == --head ]] && head="$2"
@@ -92,898 +729,673 @@ case "$1 $2" in
     ;;
   *) exit 1 ;;
 esac
-EOF
-  # A `gitleaks` that scans the range it is handed through --log-opts for a marker, so a case
-  # proves land passes the unlanded range rather than whatever the stub would pick.
-  cat >"$stubs/gitleaks" <<'EOF'
-#!/usr/bin/env bash
+"""
+
+# A `gitleaks` that scans the range it is handed through --log-opts for a marker, so a case proves
+# land passes the unlanded range rather than whatever the stub would pick.
+GITLEAKS_STUB = r"""#!/usr/bin/env bash
 opts=""
 for arg in "$@"; do
   case "$arg" in --log-opts=*) opts="${arg#--log-opts=}" ;; esac
 done
 # shellcheck disable=SC2086
-if git log -p -U0 $opts | grep -q LEAKME; then
+if git log -p -U0 $opts | grep LEAKME >/dev/null; then
   echo "Finding: LEAKME"
   exit 1
 fi
-EOF
-  chmod +x "$stubs/gh" "$stubs/gitleaks"
-  export PATH="$stubs:$PATH"
-
-  # A fresh origin and clone per case, on a feature branch one commit ahead, as $clone and $origin.
-  case_number=0
-  fresh() {
-    case_number=$((case_number + 1))
-    local base="$workdir/case$case_number"
-    origin="$base/owner/repo.git"
-    clone="$base/clone"
-    git init -q --bare -b main "$origin"
-    git init -q -b main "$base/seed"
-    echo base >"$base/seed/file"
-    git -C "$base/seed" add file
-    git -C "$base/seed" commit -q -m init
-    git -C "$base/seed" push -q "$origin" main
-    git clone -q "$origin" "$clone"
-    git -C "$clone" checkout -q -b feature
-    echo feature >>"$clone/file"
-    git -C "$clone" commit -q -am "feature work"
-    rm -f "$stubs/calls" "$stubs"/prs*.json "$stubs/title" "$stubs/body"
-    cd "$clone"
-  }
-
-  run() {
-    EXIT=0
-    OUT=$(CLAUDE_HOOK_SELFTEST= "$SELF" "$@" 2>&1) || EXIT=$?
-  }
-  fail() { printf 'FAIL %s\n' "$*"; fails=1; }
-  want_exit() { [[ "$EXIT" == "$2" ]] || fail "$1: want_exit=$2 got_exit=$EXIT :: $OUT"; }
-  want_out() { [[ "$OUT" == *"$2"* ]] || fail "$1: output missing $(printf %q "$2") :: $OUT"; }
-  called() { grep -q "^$2" "$stubs/calls" 2>/dev/null || fail "$1: gh $2 was not called :: $(cat "$stubs/calls" 2>/dev/null)"; }
-  not_called() { ! grep -q "^$2" "$stubs/calls" 2>/dev/null || fail "$1: gh $2 was called :: $(cat "$stubs/calls")"; }
-  pushed() { [[ "$(git -C "$origin" rev-parse -q --verify refs/heads/feature)" == "$(git rev-parse HEAD)" ]] || fail "$1: origin's feature is not HEAD"; }
-  not_pushed() { [[ "$(git -C "$origin" rev-parse -q --verify refs/heads/feature || true)" != "$(git rev-parse HEAD)" ]] || fail "$1: origin's feature was pushed"; }
-  # A draft body as land requires it: one `<details>` fold around the text.
-  fold() { printf '<details>\n<summary>M</summary>\n\n%s\n</details>' "$1"; }
-  draft() { printf '%s\n\n%s\n' "$1" "$(fold "$2")" >"$(CLAUDE_HOOK_SELFTEST= "$SELF" --path)"; }
-  # The land section a draft made with `draft` lands as.
-  section() { printf '<!-- land:start -->\n%s\n<!-- land:end -->' "$(fold "$1")"; }
-  # A PR record as `gh pr list` would print it, in prs.json.
-  prs() { printf '%s' "$1" >"$stubs/prs.json"; }
-
-  # --- --state, and where it declines to answer ---
-  cd "$workdir"
-  run --state
-  want_exit "--state outside a repo" 1
-  [[ -z "$OUT" ]] || fail "--state outside a repo printed :: $OUT"
-
-  fresh
-  run --state
-  want_exit "--state on a fresh branch" 0
-  want_out "--state draft" "draft=no"
-  want_out "--state landed" "landed=no"
-  want_out "--state stale" "stale=no"
-  want_out "--state draft_changed" "draft_changed=no"
-  want_out "--state unlanded" "unlanded=1"
-  want_out "--state workflows" "workflows=no"
-  want_out "--state pr_failed" "pr_failed=no"
-  want_out "--state default" "default=no"
-  want_out "--state path" "path=$workdir/.local/state/git-land$clone/feature/pr.md"
-  XDG_STATE_HOME="$workdir/xdg" run --state
-  want_out "--state path under XDG_STATE_HOME" "path=$workdir/xdg/git-land$clone/feature/pr.md"
-  git checkout -q main
-  run --state
-  want_out "--state on the default branch" "default=yes"
-  git remote set-head origin --delete
-  run --state
-  want_out "--state with no origin/HEAD" "default=unknown"
-  git checkout -q feature
-  run --state
-  want_out "--state off the default with no origin/HEAD" "default=unknown"
-  git checkout -q --detach
-  run --state
-  want_exit "--state on a detached HEAD" 1
-  git checkout -q feature
-  git remote rename origin elsewhere
-  run --state
-  want_exit "--state with no origin" 1
-  git remote rename elsewhere origin
-
-  # --- --path creates the directory and prints an absolute path ---
-  run --path
-  want_exit "--path" 0
-  [[ "$OUT" == /*/git-land/*/feature/pr.md && -d "$(dirname "$OUT")" ]] || fail "--path printed $OUT"
-
-  # --- refusals before anything is pushed ---
-  run
-  want_exit "no PR and no draft" 1
-  want_out "no PR and no draft names --path" "git land --path"
-  not_pushed "no PR and no draft"
-
-  draft "Add feature" "Why and how."
-  echo dirty >>file
-  run
-  want_exit "dirty tree" 1
-  want_out "dirty tree" "uncommitted changes"
-  not_pushed "dirty tree"
-  git checkout -q -- file
-
-  GH_AUTH_EXIT=1 run
-  want_exit "gh can't read the host" 1
-  want_out "gh can't read the host" "Josh pushes by hand"
-  not_pushed "gh can't read the host"
-
-  printf 'just a title\nno blank line\n' >"$(CLAUDE_HOOK_SELFTEST= "$SELF" --path)"
-  run
-  want_exit "misshapen draft" 1
-  want_out "misshapen draft" "blank line"
-  not_pushed "misshapen draft"
-
-  # --- the body is one fold, and nothing outside it ---
-  unfolded() {
-    printf 'T\n\n%s\n' "$2" >"$(CLAUDE_HOOK_SELFTEST= "$SELF" --path)"
-    run
-    want_exit "$1" 1
-    want_out "$1" "move that text into the fold"
-    not_pushed "$1"
-  }
-  unfolded "text before the fold" "Closes #12"$'\n\n'"$(fold 'Body.')"
-  unfolded "text after the fold" "$(fold 'Body.')"$'\nAfterthought.'
-  unfolded "no fold at all" "Body."
-  unfolded "no summary" $'<details>\n\nBody.\n</details>'
-  unfolded "text between two folds" "$(fold 'One.')"$'\nBetween.\n'"$(fold 'Two.')"
-  unfolded "a fold never closed" $'<details>\n<summary>M</summary>\n\nBody.'
-  unfolded "an inner fold left open" $'<details>\n<summary>M</summary>\n<details>\nBody.\n</details>'
-  printf 'T\n\n%s\n' $'\n<details open>\n<summary>M</summary>\r\n\nCloses #12, and `</details>` inline.\n\n<details>\n<summary>Log</summary>\nnested\n</details>\n</details>  \n\n' \
-    >"$(CLAUDE_HOOK_SELFTEST= "$SELF" --path)"
-  run
-  want_exit "one fold with a nested one, blank edges, and an inline tag" 0
-  pushed "one fold with a nested one, blank edges, and an inline tag"
-  fresh
-
-  # --- first land: push, then a draft PR from the draft, wrapped in markers ---
-  draft "Add feature" "Why and how."
-  run
-  want_exit "first land" 0
-  pushed "first land"
-  called "first land" "pr create --repo localhost/owner/repo --head feature --base main --draft"
-  [[ "$(cat "$stubs/title")" == "Add feature" ]] || fail "first land title: $(cat "$stubs/title")"
-  [[ "$(cat "$stubs/body")" == "$(section 'Why and how.')" ]] ||
-  fail "first land body: $(cat "$stubs/body")"
-  run --state
-  want_out "--state after landing" "landed=yes"
-  want_out "--state after landing, draft" "draft_changed=no"
-  want_out "--state after landing, unlanded" "unlanded=0"
-
-  # --- an open PR: the draft decides what is edited, and Josh's text survives ---
-  prs '[{"number":7,"state":"OPEN","title":"Josh retitled","autoMergeRequest":null,"body":"Josh opener\r\n<!-- land:start -->\r\nWhy and how.\r\n<!-- land:end -->\r\nJosh footer"}]'
-  echo more >>file
-  git commit -q -am more
-  rm -f "$stubs/calls"
-  run
-  want_exit "unchanged draft" 0
-  pushed "unchanged draft"
-  not_called "unchanged draft" "pr edit"
-  not_called "unchanged draft" "pr create"
-
-  draft "Add feature" "A better body."
-  echo again >>file
-  git commit -q -am again
-  rm -f "$stubs/calls"
-  run
-  want_exit "body changed" 0
-  called "body changed" "pr edit 7 --repo localhost/owner/repo"
-  [[ ! -e "$stubs/title" ]] || fail "body changed: title was sent :: $(cat "$stubs/title")"
-  body=$(tr -d '\r' <"$stubs/body")
-  [[ "$body" == "Josh opener"$'\n'"$(section 'A better body.')"$'\nJosh footer' ]] ||
-  fail "body changed: body was :: $body"
-
-  draft "Add the feature properly" "A better body."
-  rm -f "$stubs/calls"
-  run
-  want_exit "title changed" 0
-  [[ "$(cat "$stubs/title" 2>/dev/null)" == "Add the feature properly" ]] || fail "title changed: title not sent"
-
-  prs '[{"number":7,"state":"OPEN","title":"T","autoMergeRequest":null,"body":"Josh only"}]'
-  draft "Add the feature properly" "Body three."
-  rm -f "$stubs/calls"
-  run
-  want_exit "no markers in the live body" 0
-  [[ "$(cat "$stubs/body")" == "Josh only"$'\n\n'"$(section 'Body three.')" ]] ||
-  fail "no markers: body was :: $(cat "$stubs/body")"
-
-  # --- no local draft: the PR's own text becomes the draft, and the PR is left alone ---
-  prs '[{"number":7,"state":"OPEN","title":"From elsewhere","autoMergeRequest":null,"body":"x\n<!-- land:start -->\nLive text.\n<!-- land:end -->"}]'
-  path=$(CLAUDE_HOOK_SELFTEST= "$SELF" --path)
-  rm -f "$path" "$(dirname "$path")/landed.md"
-  echo yet >>file
-  git commit -q -am yet
-  rm -f "$stubs/calls"
-  run
-  want_exit "no local draft" 0
-  not_called "no local draft" "pr edit"
-  [[ "$(cat "$path")" == $'From elsewhere\n\nLive text.' ]] || fail "no local draft: wrote :: $(cat "$path")"
-  run --state
-  want_out "no local draft, then --state" "draft_changed=no"
-
-  # --- auto-merge armed: refuse before pushing ---
-  prs '[{"number":7,"state":"OPEN","title":"T","autoMergeRequest":{"enabledAt":"x"},"body":""}]'
-  echo armed >>file
-  git commit -q -am armed
-  run
-  want_exit "auto-merge armed" 1
-  want_out "auto-merge armed" "turn it off"
-  not_pushed "auto-merge armed"
-
-  # --- a closed PR that is this branch's: its head is in HEAD's history ---
-  fresh
-  draft "T" "B"
-  git push -q -u origin feature
-  git -C "$origin" update-ref refs/pull/3/head "$(git rev-parse HEAD)"
-  prs '[{"number":3,"state":"MERGED","title":"T","autoMergeRequest":null,"body":""}]'
-  echo after >>file
-  git commit -q -am after
-  run
-  want_exit "merged PR of this branch" 1
-  want_out "merged PR of this branch" "#3 is merged"
-  not_pushed "merged PR of this branch"
-
-  # --- a closed PR whose last commit this clone never pulled still counts as this branch's ---
-  fresh
-  draft "T" "B"
-  git push -q -u origin feature
-  git clone -q -b feature "$origin" "$workdir/other$case_number"
-  echo bot >>"$workdir/other$case_number/file"
-  git -C "$workdir/other$case_number" commit -q -am "autofix"
-  git -C "$workdir/other$case_number" push -q origin feature
-  git -C "$origin" update-ref refs/pull/4/head "$(git -C "$workdir/other$case_number" rev-parse HEAD)"
-  prs '[{"number":4,"state":"CLOSED","title":"T","autoMergeRequest":null,"body":""}]'
-  run
-  want_exit "closed PR with an unpulled head" 1
-  want_out "closed PR with an unpulled head" "#4 is closed"
-
-  # --- a closed PR from an earlier branch of the same name shares nothing, so it counts as no PR ---
-  fresh
-  git -C "$workdir/case$case_number/seed" checkout -q -b old
-  echo old >>"$workdir/case$case_number/seed/file"
-  git -C "$workdir/case$case_number/seed" commit -q -am old
-  git -C "$workdir/case$case_number/seed" push -q "$origin" old
-  git -C "$origin" update-ref refs/pull/2/head "$(git -C "$workdir/case$case_number/seed" rev-parse HEAD)"
-  git -C "$origin" update-ref -d refs/heads/old
-  prs '[{"number":2,"state":"MERGED","title":"Old","autoMergeRequest":null,"body":""}]'
-  draft "New" "Fresh body."
-  run
-  want_exit "closed PR from an earlier branch" 0
-  called "closed PR from an earlier branch" "pr create"
-
-  # --- a land directory left by an earlier branch of the same name ---
-  fresh
-  path=$(CLAUDE_HOOK_SELFTEST= "$SELF" --path)
-  git checkout -q -b scratch main
-  echo unrelated >other
-  git add other
-  git commit -q -m unrelated
-  git rev-parse HEAD >"$(dirname "$path")/pushed"
-  git checkout -q feature
-  printf 'Old title\n\nOld body.\n' >"$path"
-  run --state
-  want_out "earlier branch's directory, --state" "stale=yes"
-  want_out "earlier branch's directory, --state landed" "landed=no"
-  want_out "earlier branch's directory, --state draft_changed" "draft_changed=yes"
-  run
-  want_exit "earlier branch's directory" 1
-  want_out "earlier branch's directory" "earlier branch"
-  [[ -f "$(dirname "$path").old/pr.md" && ! -e "$path" ]] || fail "earlier branch's directory was not moved aside"
-  not_pushed "earlier branch's directory"
-
-  # --- a secret in the unlanded range ---
-  fresh
-  draft "T" "B"
-  echo "key LEAKME" >>file
-  git commit -q -am leak
-  echo clean >other
-  git add other
-  git commit -q -m clean
-  run
-  want_exit "secret in range" 1
-  want_out "secret in range" "LEAKME"
-  not_pushed "secret in range"
-
-  # --- a workflow file in the range, with and without --workflows ---
-  fresh
-  draft "T" "B"
-  mkdir -p .github/workflows sub
-  echo "on: push" >.github/workflows/ci.yml
-  echo "runs: {}" >sub/action.yaml
-  git add .github sub
-  git commit -q -m workflows
-  run --state
-  want_out "--state with a workflow file unlanded" "workflows=yes"
-  run
-  want_exit "workflow file" 1
-  want_out "workflow file lists ci.yml" ".github/workflows/ci.yml"
-  want_out "workflow file lists action.yaml" "sub/action.yaml"
-  want_out "workflow file names the flag" "git land --workflows"
-  not_pushed "workflow file"
-  run --workflows
-  want_exit "workflow file with --workflows" 0
-  pushed "workflow file with --workflows"
-
-  # --- a fork: push, open nothing ---
-  fresh
-  GH_FORK=true run
-  want_exit "fork" 0
-  pushed "fork"
-  not_called "fork" "pr "
-
-  # --- a fork whose origin lags upstream: upstream's commits are in the range ---
-  fresh
-  upstream="$workdir/case$case_number/upstream.git"
-  git clone -q --bare "$origin" "$upstream"
-  git clone -q "$upstream" "$workdir/case$case_number/up"
-  mkdir -p "$workdir/case$case_number/up/.github/workflows"
-  echo "on: push" >"$workdir/case$case_number/up/.github/workflows/up.yml"
-  git -C "$workdir/case$case_number/up" add .github
-  git -C "$workdir/case$case_number/up" commit -q -m "upstream workflow"
-  git -C "$workdir/case$case_number/up" push -q origin main
-  git remote add upstream "$upstream"
-  git fetch -q upstream
-  git merge -q --no-edit upstream/main
-  GH_FORK=true run
-  want_exit "fork behind upstream" 1
-  want_out "fork behind upstream" ".github/workflows/up.yml"
-
-  # --- non-fast-forward: someone else pushed the branch ---
-  fresh
-  draft "T" "B"
-  git push -q -u origin feature
-  git clone -q -b feature "$origin" "$workdir/other$case_number"
-  echo bot >>"$workdir/other$case_number/file"
-  git -C "$workdir/other$case_number" commit -q -am "autofix"
-  git -C "$workdir/other$case_number" push -q origin feature
-  echo mine >>file
-  git commit -q -am mine
-  prs '[{"number":9,"state":"OPEN","title":"T","autoMergeRequest":null,"body":""}]'
-  run
-  want_exit "non-fast-forward" 1
-  want_out "non-fast-forward" "git pull --ff"
-
-  # --- a PR that fails to open: pushed, but not landed, so landing again opens it ---
-  fresh
-  draft "Add feature" "Why and how."
-  GH_CREATE_EXIT=1 run
-  want_exit "the PR fails to open" 1
-  pushed "the PR fails to open"
-  run --state
-  want_out "the PR fails to open, --state" "landed=no"
-  want_out "the PR fails to open, --state pr_failed" "pr_failed=yes"
-  want_out "the PR fails to open, --state unlanded" "unlanded=0"
-  want_out "the PR fails to open, --state stale" "stale=no"
-  rm -f "$stubs/calls"
-  run
-  want_exit "the PR opens on the retry" 0
-  called "the PR opens on the retry" "pr create"
-  run --state
-  want_out "the PR opens on the retry, --state" "landed=yes"
-  want_out "the PR opens on the retry, --state pr_failed" "pr_failed=no"
-
-  # --- a land directory left in the git directory moves to the state directory ---
-  fresh
-  old="$(git rev-parse --absolute-git-dir)/land/feature"
-  mkdir -p "$old"
-  echo "old draft" >"$old/pr.md"
-  run --path
-  [[ "$(cat "$OUT" 2>/dev/null)" == "old draft" ]] || fail "old land directory: --path printed $OUT, without the old draft"
-  [[ ! -e "$old" ]] || fail "old land directory: still in the git directory"
-
-  # --- a branch stacked on another: its PR targets the parent while the parent's PR is unmerged ---
-  stacked() {
-    fresh
-    git checkout -q -b parent main
-    echo parent >other
-    git add other
-    git commit -q -m parent
-    git checkout -q feature
-    git config branch.feature.gh-merge-base parent
-    draft "Stacked" "On parent."
-  }
-  stacked
-  run
-  want_exit "stacked on a parent not on origin" 1
-  want_out "stacked on a parent not on origin" "parent lands first"
-  not_pushed "stacked on a parent not on origin"
-
-  stacked
-  git push -q origin parent
-  run
-  want_exit "stacked on a parent" 0
-  called "stacked on a parent" "pr create --repo localhost/owner/repo --head feature --base parent --draft"
-
-  stacked
-  git push -q origin parent
-  printf '%s' '[{"number":5,"state":"MERGED","baseRefName":"main"},{"number":8,"state":"OPEN","baseRefName":"main"}]' >"$stubs/prs-parent.json"
-  run
-  want_exit "stacked on a parent whose name was reused after it merged" 0
-  called "stacked on a parent whose name was reused after it merged" "pr create --repo localhost/owner/repo --head feature --base parent --draft"
-
-  # --- the parent merged: the PR targets what the parent merged into, and the branch is told to merge it in ---
-  stacked
-  git -C "$workdir/case$case_number/seed" commit -q --allow-empty -m "parent, squashed"
-  git -C "$workdir/case$case_number/seed" push -q "$origin" main
-  printf '%s' '[{"number":5,"state":"MERGED","baseRefName":"main"}]' >"$stubs/prs-parent.json"
-  run
-  want_exit "stacked on a merged parent" 0
-  called "stacked on a merged parent" "pr create --repo localhost/owner/repo --head feature --base main --draft"
-  want_out "stacked on a merged parent" "merge origin/main into this branch"
-
-  stacked
-  git checkout -q -b middle parent
-  git push -q origin middle
-  git checkout -q feature
-  git config branch.feature.gh-merge-base parent
-  printf '%s' '[{"number":5,"state":"MERGED","baseRefName":"middle"}]' >"$stubs/prs-parent.json"
-  run
-  want_exit "stacked on a parent merged into another stacked branch" 0
-  called "stacked on a parent merged into another stacked branch" "pr create --repo localhost/owner/repo --head feature --base middle --draft"
-  not_called "stacked on a parent merged into another stacked branch" "pr list --repo localhost/owner/repo --head main"
-
-  # --- an open PR on a merged parent moves to what the parent merged into; one set by hand stays ---
-  stacked
-  git push -q origin parent
-  printf '%s' '[{"number":5,"state":"MERGED","baseRefName":"main"}]' >"$stubs/prs-parent.json"
-  prs '[{"number":7,"state":"OPEN","title":"Stacked","baseRefName":"parent","autoMergeRequest":null,"body":""}]'
-  run
-  want_exit "open PR on a merged parent" 0
-  called "open PR on a merged parent" "pr edit 7 --repo localhost/owner/repo --base main"
-
-  stacked
-  git push -q origin parent
-  prs '[{"number":7,"state":"OPEN","title":"Stacked","baseRefName":"elsewhere","autoMergeRequest":null,"body":""}]'
-  run
-  want_exit "open PR with a base set by hand" 0
-  not_called "open PR with a base set by hand" "pr edit 7 --repo localhost/owner/repo --base"
-
-  # --- the default branch: push, open no PR ---
-  fresh
-  git checkout -q main
-  echo direct >>file
-  git commit -q -am direct
-  run
-  want_exit "default branch" 0
-  [[ "$(git -C "$origin" rev-parse main)" == "$(git rev-parse HEAD)" ]] || fail "default branch: not pushed"
-  not_called "default branch" "pr list"
-
-  if [[ "$fails" == 0 ]]; then
-    echo "$(basename "$0"): all self-tests passed"
-  fi
-  exit "$fails"
-fi
-
-START_MARKER='<!-- land:start -->'
-END_MARKER='<!-- land:end -->'
-
-die() {
-  printf 'git land: %s\n' "$*" >&2
-  exit 1
-}
-
-# Sets BRANCH, LAND_DIR, DRAFT, LANDED, PUSHED, and PR_FAILED for the current branch, from the worktree's
-# toplevel. Returns non-zero, saying nothing, where there is no branch to land.
-resolve() {
-  local top path
-  top=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
-  cd "$top"
-  BRANCH=$(git symbolic-ref --quiet --short HEAD) || return 1
-  git rev-parse --quiet --verify HEAD >/dev/null || return 1
-  git remote get-url origin >/dev/null 2>&1 || return 1
-  # Outside the git directory, because Claude Code treats everything under `.git/` as a protected
-  # path whose writes no allow rule or hook can pre-approve, so a draft there prompts on every write
-  # in manual mode. Keyed by the worktree's path, so each worktree keeps its own.
-  LAND_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/git-land$top/$BRANCH"
-  DRAFT="$LAND_DIR/pr.md"
-  LANDED="$LAND_DIR/landed.md"
-  PUSHED="$LAND_DIR/pushed"
-  PR_FAILED="$LAND_DIR/pr-failed"
-  # TODO: delete once no worktree's land directory predates the move out of the git directory.
-  path=$(git rev-parse --git-path "land/$BRANCH")
-  [[ "$path" == /* ]] || path="$PWD/$path"
-  if [[ -d "$path" && ! -e "$LAND_DIR" ]]; then
-    mkdir -p "$(dirname "$LAND_DIR")"
-    mv "$path" "$LAND_DIR"
-  fi
-}
-
-# The directory belongs to an earlier branch of this name when the commit it last pushed isn't in
-# HEAD's history (or no longer exists at all).
-is_stale() {
-  [[ -f "$PUSHED" ]] || return 1
-  ! git merge-base --is-ancestor "$(cat "$PUSHED")" HEAD 2>/dev/null
-}
-
-move_aside() {
-  rm -rf "$LAND_DIR.old"
-  mv "$LAND_DIR" "$LAND_DIR.old"
-}
-
-unlanded_count() {
-  git rev-list --count HEAD --not --remotes=origin
-}
-
-# The unlanded files GitHub runs with the repo's secrets and token as soon as they're pushed, one per
-# line: land pushes them only with `--workflows`.
-unlanded_workflow_files() {
-  git log --format= --name-only HEAD --not --remotes=origin | sort -u |
-  grep -E '^\.github/workflows/|(^|/)action\.ya?ml$' || true
-}
-
-# Whether this is the default branch, from `refs/remotes/origin/HEAD` (local, unlike the `gh repo view`
-# land itself asks): `unknown` where origin has no HEAD. Every consumer acts only on `no`, since
-# unlanded commits on the default branch are Josh's rather than Claude's to publish.
-default_state() {
-  local default
-  default=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD) || { echo unknown; return; }
-  [[ "$BRANCH" == "${default#origin/}" ]] && echo yes || echo no
-}
-
-print_state() {
-  local draft=no landed=no stale=no changed=no pr_failed=no workflows=no unlanded
-  [[ -f "$DRAFT" ]] && draft=yes
-  unlanded=$(unlanded_count)
-  # Every stop reads this state several times, and listing the files diffs each unlanded commit.
-  [[ "$unlanded" == 0 || -z "$(unlanded_workflow_files)" ]] || workflows=yes
-  if is_stale; then
-    stale=yes
-  elif [[ -f "$PR_FAILED" ]]; then
-    pr_failed=yes
-  elif [[ -f "$PUSHED" ]]; then
-    landed=yes
-  fi
-  if [[ "$draft" == yes ]]; then
-    if [[ "$landed" == no || ! -f "$LANDED" ]] || ! cmp -s "$DRAFT" "$LANDED"; then
-      changed=yes
-    fi
-  fi
-  printf 'path=%s\ndraft=%s\nlanded=%s\nstale=%s\ndraft_changed=%s\nunlanded=%s\nworkflows=%s\npr_failed=%s\ndefault=%s\n' \
-    "$DRAFT" "$draft" "$landed" "$stale" "$changed" "$unlanded" "$workflows" "$pr_failed" "$(default_state)"
-}
-
-# `<host>/<owner>/<repo>` from a remote URL: https, `ssh://`, scp-style `user@host:owner/repo`, or a
-# local path (host `localhost`, which no `gh` reads, so land refuses there rather than guessing).
-repo_from_url() {
-  local url="$1" host path
-  case "$url" in
-    *://*)
-      url="${url#*://}"
-      url="${url#*@}"
-      host="${url%%/*}"
-      host="${host%%:*}"
-      path="${url#*/}"
-      ;;
-    /*)
-      host=localhost
-      path="$url"
-      ;;
-    *:*)
-      url="${url#*@}"
-      host="${url%%:*}"
-      path="${url#*:}"
-      ;;
-    *) return 1 ;;
-  esac
-  path="${path%/}"
-  path="${path%.git}"
-  local repo="${path##*/}" owner="${path%/*}"
-  owner="${owner##*/}"
-  [[ -n "$host" && -n "$owner" && -n "$repo" && "$owner" != "$path" ]] || return 1
-  printf '%s/%s/%s\n' "$host" "$owner" "$repo"
-}
-
-draft_title() { sed -n 1p "$1"; }
-draft_body() { tail -n +3 "$1"; }
-
-check_draft_shape() {
-  [[ -n "$(draft_title "$DRAFT")" ]] ||
-  die "the draft at $DRAFT has no title. Claude: put the PR title on its first line, then land again."
-  [[ -z "$(sed -n 2p "$DRAFT")" ]] ||
-  die "the draft at $DRAFT needs a blank line after the title, like a commit message. Claude: fix it, then land again."
-  [[ -n "$(draft_body "$DRAFT" | tr -d '[:space:]')" ]] ||
-  die "the draft at $DRAFT has no body. Claude: write the body under the blank line, then land again."
-  local problem
-  problem=$(fold_problem "$DRAFT")
-  [[ -z "$problem" ]] ||
-  die "the draft at $DRAFT $problem. Its body is one \`<details>\` fold, opened by a \`<summary>\` naming your model, with everything you write inside it, closing keywords (\`Closes #12\`) included: the land section outside the fold is Josh's to leave empty. Claude: move that text into the fold, then land again."
-}
-
-# Why the draft's body isn't a single `<details>` fold, or nothing where it is. Only a tag alone on its
-# line opens or closes a fold, so a `</details>` quoted inline in the prose doesn't end it early.
-fold_problem() {
-  draft_body "$1" | tr -d '\r' | awk '
-    { sub(/[ \t]+$/, "") }
-    $0 != "" { lines[++n] = $0 }
-    END {
-      if (lines[1] !~ /^<details( open)?>$/) { print "has text before its <details> fold"; exit }
-      if (lines[2] !~ /^<summary>.*<\/summary>$/) { print "has no <summary> line right after <details>"; exit }
-      if (lines[n] != "</details>") { print "has text after its </details>, or never closes the fold"; exit }
-      depth = 0
-      for (i = 1; i <= n; i++) {
-        if (lines[i] ~ /^<details( open)?>$/) depth++
-        else if (lines[i] == "</details>") depth--
-        if (depth == 0 && i < n) { print "has text between two folds, outside both"; exit }
-      }
-      if (depth != 0) print "has unbalanced <details> tags"
-    }
-  '
-}
-
-# The live body with the text between the land markers replaced by the draft's body, or with a marked
-# section appended where the body has no markers. Carriage returns, which GitHub's web editor writes,
-# are ignored when finding the markers and kept everywhere else.
-merge_body() {
-  local live="$1" section="$2"
-  if printf '%s\n' "$live" | tr -d '\r' | grep -qxF "$START_MARKER" &&
-  printf '%s\n' "$live" | tr -d '\r' | grep -qxF "$END_MARKER"; then
-    printf '%s' "$live" | SECTION="$section" START="$START_MARKER" END="$END_MARKER" awk '
-      { line = $0; sub(/\r$/, "", line) }
-      line == ENVIRON["START"] && !done { printf "%s\n", ENVIRON["SECTION"]; skipping = 1; next }
-      skipping && line == ENVIRON["END"] { skipping = 0; done = 1; next }
-      !skipping { print }
-    '
-  elif [[ -n "$live" ]]; then
-    printf '%s\n\n%s\n' "$live" "$section"
-  else
-    printf '%s\n' "$section"
-  fi
-}
-
-# The text between the land markers in a live body, or the whole body where it has none.
-marked_text() {
-  local live
-  live=$(printf '%s' "$1" | tr -d '\r')
-  if printf '%s\n' "$live" | grep -qxF "$START_MARKER"; then
-    printf '%s\n' "$live" | START="$START_MARKER" END="$END_MARKER" awk '
-      $0 == ENVIRON["END"] { exit }
-      inside { print }
-      $0 == ENVIRON["START"] { inside = 1 }
-    '
-  else
-    printf '%s\n' "$live"
-  fi
-}
-
-# Whether PR <number> is this branch's: its head, which GitHub keeps at refs/pull/<n>/head after the
-# branch is deleted, shares a commit with HEAD that the default branch lacks. Asking whether the head
-# is in HEAD's history instead would misread a PR whose last commit came from pre-commit.ci or another
-# machine and was never pulled here.
-is_this_branchs() {
-  local number="$1" default="$2" head base
-  git fetch --quiet origin "refs/pull/$number/head" 2>/dev/null || return 1
-  head=$(git rev-parse FETCH_HEAD)
-  for base in $(git merge-base --all "$head" HEAD 2>/dev/null); do
-    git merge-base --is-ancestor "$base" "refs/remotes/origin/$default" 2>/dev/null || return 0
-  done
-  return 1
-}
-
-# The branches this one's PR targets in turn, one per line, the last being its base now: the parent
-# `branch.<name>.gh-merge-base` records, or the default branch where none is, then for each parent whose
-# newest PR has merged, the branch that PR merged into. The newest rather than any, since a branch name
-# can be reused once its PR merges.
-base_chain() {
-  local repo="$1" default="$2" base merged_into parent_prs hops=0
-  base=$(git config --get "branch.$BRANCH.gh-merge-base") || base="$default"
-  echo "$base"
-  while [[ "$base" != "$default" ]]; do
-    # Each hop is a merged PR, so only merges that loop back on themselves get this far.
-    ((++hops <= 10)) || die "following $BRANCH's merged parents went past ten hops, at $base. Claude: say so and stop."
-    parent_prs=$(gh pr list --repo "$repo" --head "$base" --state all --json number,state,baseRefName --limit 20) ||
-    die "gh couldn't list $repo's pull requests. Claude: say so and stop."
-    merged_into=$(jq -r 'sort_by(-.number) | first | select(.state == "MERGED") | .baseRefName' <<<"$parent_prs")
-    [[ -n "$merged_into" ]] || return 0
-    base="$merged_into"
-    echo "$base"
-  done
-}
-
-land() {
-  local allow_workflows="$1"
-
-  if is_stale; then
-    move_aside
-    die "the land directory for $BRANCH was left by an earlier branch of the same name, so its draft may describe that branch. It's moved to $LAND_DIR.old. Claude: write this branch's draft at $DRAFT (git land --path), then land again."
-  fi
-
-  git diff --quiet HEAD -- ||
-  die "tracked files have uncommitted changes, and what lands is the commits. Claude: commit them (or say why not), then land again."
-
-  local url repo host
-  url=$(git remote get-url --push origin)
-  repo=$(repo_from_url "$url") ||
-  die "can't read <host>/<owner>/<repo> from origin's push URL ($url). Josh pushes by hand here. Claude, stop here and say so."
-  host="${repo%%/*}"
-
-  command -v gh >/dev/null 2>&1 && gh auth status --hostname "$host" >/dev/null 2>&1 ||
-  die "gh can't read $host, so land can't check for an armed auto-merge or open the PR. Josh pushes by hand here. Claude, stop here and say so."
-
-  git fetch --quiet origin || die "git fetch origin failed. Claude: say so and stop; Josh checks the remote."
-
-  if [[ "$(unlanded_count)" -gt 0 ]]; then
-    command -v gitleaks >/dev/null 2>&1 ||
-    die "gitleaks isn't installed, so the unlanded commits can't be scanned. Josh installs it (mise install gitleaks). Claude, stop here and say so."
-    local findings
-    if ! findings=$(gitleaks git --log-opts="HEAD --not --remotes=origin" --redact --no-banner --no-color --verbose "$PWD" 2>&1); then
-      die "gitleaks flagged the unlanded commits, so nothing was pushed:
-
-$findings
-
-Claude: stop and tell Josh. Removing a secret means rewriting those commits, which is Josh's call; a false positive takes a gitleaks:allow comment or a .gitleaksignore entry, also Josh's."
-    fi
-
-    local workflows
-    workflows=$(unlanded_workflow_files)
-    if [[ -n "$workflows" && "$allow_workflows" != yes ]]; then
-      die "the unlanded commits change files GitHub runs with the repo's secrets and token as soon as they're pushed:
-
-$workflows
-
-Claude: run \`git land --workflows\` now, without asking in text first. Its permission prompt is where Josh approves it."
-    fi
-  fi
-
-  local meta is_fork default
-  meta=$(gh repo view "$repo" --json isFork,defaultBranchRef) ||
-  die "gh couldn't read $repo. Claude: say so and stop."
-  is_fork=$(jq -r '.isFork' <<<"$meta")
-  default=$(jq -r '.defaultBranchRef.name' <<<"$meta")
-
-  local opens_prs=yes
-  [[ "$is_fork" == true || "$BRANCH" == "$default" ]] && opens_prs=no
-
-  local prs="[]" number="" state="" live_title="" live_body="" live_base="" chain="$default" base="$default"
-  if [[ "$opens_prs" == yes ]]; then
-    chain=$(base_chain "$repo" "$default") || exit 1
-    base=$(tail -n 1 <<<"$chain")
-    prs=$(gh pr list --repo "$repo" --head "$BRANCH" --state all \
-      --json number,state,title,body,baseRefName,autoMergeRequest --limit 20) ||
-    die "gh couldn't list $repo's pull requests. Claude: say so and stop."
-    number=$(jq -r '[.[] | select(.state == "OPEN")] | sort_by(-.number) | first | .number // empty' <<<"$prs")
-    if [[ -z "$number" ]]; then
-      local candidate
-      for candidate in $(jq -r '[.[] | select(.state != "OPEN")] | sort_by(-.number) | .[].number' <<<"$prs"); do
-        if is_this_branchs "$candidate" "$default"; then
-          state=$(jq -r --argjson n "$candidate" '.[] | select(.number == $n) | .state | ascii_downcase' <<<"$prs")
-          die "#$candidate is $state, and it's this branch's, so commits pushed here land nowhere. Claude: stop and say so; Josh decides whether this work gets a new branch."
-        fi
-      done
-    else
-      [[ "$(jq -r --argjson n "$number" '.[] | select(.number == $n) | .autoMergeRequest != null' <<<"$prs")" == false ]] ||
-      die "auto-merge is armed on #$number, so a push would merge it once CI is green. Josh has to turn it off on the PR before this branch can land. Claude, stop here and say so."
-      live_title=$(jq -r --argjson n "$number" '.[] | select(.number == $n) | .title' <<<"$prs")
-      live_body=$(jq -r --argjson n "$number" '.[] | select(.number == $n) | .body' <<<"$prs")
-      live_base=$(jq -r --argjson n "$number" '.[] | select(.number == $n) | .baseRefName' <<<"$prs")
-    fi
-
-    if [[ -z "$number" ]]; then
-      [[ -f "$DRAFT" ]] ||
-      die "this branch has no PR and no draft to open one with. Claude: write the draft at $DRAFT (git land --path prints it): the title, a blank line, then the body. Then land again."
-      check_draft_shape
-      git rev-parse --verify --quiet "refs/remotes/origin/$base" >/dev/null ||
-      die "this branch is stacked on $base (branch.$BRANCH.gh-merge-base), which isn't on origin, so its PR would have no base. Claude: say so and stop; $base lands first, from its own worktree."
-    elif [[ -f "$DRAFT" ]] && ! cmp -s "$DRAFT" "$LANDED" 2>/dev/null; then
-      check_draft_shape
-    fi
-  fi
-
-  local push_output
-  if ! push_output=$(git push -u origin HEAD 2>&1); then
-    if grep -qE 'non-fast-forward|fetch first|\[rejected\]' <<<"$push_output"; then
-      die "rejected as non-fast-forward: the branch on origin has commits this one lacks (a pre-commit.ci autofix, an \"Update branch\", another machine). Claude: run \`git pull --ff\`, then land again.
-
-$push_output"
-    fi
-    die "git push failed. Claude: say so and stop.
-
-$push_output"
-  fi
-  mkdir -p "$LAND_DIR"
-  printf '%s\n' "$push_output"
-  git rev-parse HEAD >"$PUSHED"
-  rm -f "$PR_FAILED"
-
-  if [[ "$is_fork" == true ]]; then
-    echo "git land: pushed $BRANCH to origin, a fork. Josh opens the upstream PR himself."
-    return
-  fi
-  if [[ "$BRANCH" == "$default" ]]; then
-    echo "git land: pushed $BRANCH, the default branch, so there is no PR to open."
-    return
-  fi
-
-  # A merged parent's commits reach its base squashed or merged, so this branch lacks them until it merges the base in.
-  if [[ "$(wc -l <<<"$chain")" -gt 1 ]] && ! git merge-base --is-ancestor "refs/remotes/origin/$base" HEAD; then
-    echo "git land: $(head -n 1 <<<"$chain"), which this branch is stacked on, has merged, so its PR targets $base, and origin/$base has commits this branch lacks. Claude: merge origin/$base into this branch (the resolve-conflicts skill), then land again."
-  fi
-
-  local body_file
-  body_file=$(mktemp)
-  # shellcheck disable=SC2064
-  trap "rm -f '$body_file'" EXIT
-
-  if [[ -z "$number" ]]; then
-    printf '%s\n%s\n%s' "$START_MARKER" "$(draft_body "$DRAFT")" "$END_MARKER" >"$body_file"
-    gh pr create --repo "$repo" --head "$BRANCH" --base "$base" --draft \
-      --title "$(draft_title "$DRAFT")" --body-file "$body_file" || {
-      : >"$PR_FAILED"
-      die "pushed, but opening the PR failed. Claude: land again to retry."
-    }
-    cp "$DRAFT" "$LANDED"
-    return
-  fi
-
-  # Only off a parent that merged: a base set any other way is someone's choice.
-  if [[ "$live_base" != "$base" ]] && sed '$d' <<<"$chain" | grep -qxF -- "$live_base"; then
-    gh pr edit "$number" --repo "$repo" --base "$base" ||
-    die "pushed, but moving #$number off $live_base, which has merged, to $base failed. Claude: land again to retry."
-    echo "git land: #$number targeted $live_base, which has merged, so it targets $base now."
-  fi
-
-  if [[ ! -f "$DRAFT" ]]; then
-    printf '%s\n\n%s\n' "$live_title" "$(marked_text "$live_body")" >"$DRAFT"
-    cp "$DRAFT" "$LANDED"
-    echo "git land: pushed to #$number, which has no local draft here, so its current text is now the draft at $DRAFT. Claude: edit it there when the PR's description should change; the next land carries it."
-    return
-  fi
-
-  if cmp -s "$DRAFT" "$LANDED" 2>/dev/null; then
-    echo "git land: pushed to #$number; its description is unchanged."
-    return
-  fi
-
-  local section edit_args
-  section=$(printf '%s\n%s\n%s' "$START_MARKER" "$(draft_body "$DRAFT")" "$END_MARKER")
-  merge_body "$live_body" "$section" >"$body_file"
-  edit_args=(--repo "$repo" --body-file "$body_file")
-  if [[ ! -f "$LANDED" || "$(draft_title "$LANDED")" != "$(draft_title "$DRAFT")" ]]; then
-    edit_args+=(--title "$(draft_title "$DRAFT")")
-  fi
-  gh pr edit "$number" "${edit_args[@]}" ||
-  die "pushed, but updating #$number's description failed. Claude: land again to retry."
-  cp "$DRAFT" "$LANDED"
-  echo "git land: pushed to #$number and updated its description from the draft."
-}
-
-# Every form takes at most one argument, so a stray second one is refused
-# before any of them acts on it.
-if (($# > 1)); then
-  usage >&2
-  exit 2
-fi
-
-case "${1:-}" in
-  -h | --help)
-    usage
-    ;;
-  --state)
-    resolve || exit 1
-    print_state
-    ;;
-  --path)
-    resolve || die "nothing to land here: not on a branch with commits in a repo with an origin."
-    if is_stale; then
-      move_aside
-      echo "git land: moved $LAND_DIR, left by an earlier branch of the same name, to $LAND_DIR.old." >&2
-    fi
-    mkdir -p "$LAND_DIR"
-    printf '%s\n' "$DRAFT"
-    ;;
-  "" | --workflows)
-    [[ $# -le 1 ]] || {
-      usage >&2
-      exit 2
-    }
-    resolve || die "nothing to land here: not on a branch with commits in a repo with an origin."
-    land "$([[ "${1:-}" == --workflows ]] && echo yes || echo no)"
-    ;;
-  *)
-    usage >&2
-    exit 2
-    ;;
-esac
+"""
+
+
+def core_selftests() -> list[str]:
+    """The pure functions, case by case."""
+    failures = []
+
+    def check(name: str, got: object, want: object) -> None:
+        if got != want:
+            failures.append(f"FAIL {name} :: want {want!r} got {got!r}")
+
+    for url, want in [
+        ("https://github.com/owner/repo.git", "github.com/owner/repo"),
+        ("https://user@github.com:443/owner/repo/", "github.com/owner/repo"),
+        ("ssh://git@github.com/owner/repo.git", "github.com/owner/repo"),
+        ("git@github.com:owner/repo.git", "github.com/owner/repo"),
+        ("/srv/git/owner/repo.git", "localhost/owner/repo"),
+        ("https://github.com/repo", None),
+        ("repo", None),
+    ]:
+        check(f"repo_from_url({url})", repo_from_url(url), want)
+
+    marked = section("New.")
+    check("merge_body replaces the marked text", merge_body(f"Josh\n{START_MARKER}\nOld.\n{END_MARKER}\nfooter", marked), f"Josh\n{marked}\nfooter\n")
+    check(
+        "merge_body finds markers ending in carriage returns and keeps the rest's",
+        merge_body(f"Josh\r\n{START_MARKER}\r\nOld.\r\n{END_MARKER}\r\nfooter", marked),
+        f"Josh\r\n{marked}\nfooter\n",
+    )
+    check("merge_body appends to a body with no markers", merge_body("Josh only", marked), f"Josh only\n\n{marked}\n")
+    check("merge_body appends to a body with one marker", merge_body(f"{START_MARKER}\nhalf", marked), f"{START_MARKER}\nhalf\n\n{marked}\n")
+    check("merge_body of an empty body", merge_body("", marked), f"{marked}\n")
+    check("merge_body keeps one trailing newline, however many the live body has", merge_body(f"{marked}\n\n\n", marked), f"{marked}\n")
+    check("merge_body appends after a body ending in newlines", merge_body("Josh only\n\n", marked), f"Josh only\n\n{marked}\n")
+    padding = "0" * 200_000
+    check("merge_body of a large body", merge_body(f"{START_MARKER}\nOld.\n{END_MARKER}\n{padding}", marked), f"{marked}\n{padding}\n")
+
+    check("marked_text between the markers", marked_text(f"x\r\n{START_MARKER}\r\nLive.\r\n\r\n{END_MARKER}\r\ny"), "Live.")
+    check("marked_text with no markers", marked_text("all\r\nof it\n\n"), "all\nof it")
+
+    check("draft_title", draft_title("Title\n\nBody\n"), "Title")
+    check("draft_body", draft_body("Title\n\nBody\nmore\n\n"), "Body\nmore")
+    check("draft_body of a title alone", draft_body("Title\n"), "")
+    check("fold_problem of one fold", fold_problem("<details>\n<summary>M</summary>\n\nBody.\n</details>\n"), None)
+    check("fold_problem of a fold with a nested one", fold_problem("<details open>\n<summary>M</summary>\n<details>\nx\n</details>\n</details>"), None)
+    check("fold_problem of an empty body", fold_problem(""), "has text before its <details> fold")
+
+    check("workflow_files", workflow_files(["README.md", "sub/action.yaml", ".github/workflows/ci.yml", "action.yml.bak"]), [".github/workflows/ci.yml", "sub/action.yaml"])
+    return failures
+
+
+@dataclass(slots=True)
+class Sandbox:
+    """Throwaway clones of a bare origin under `workdir`, and the outcome of the last land run."""
+
+    workdir: Path
+    env: dict[str, str]
+    failures: list[str]
+    origin: Path
+    clone: Path
+    cwd: Path
+    case_number: int = 0
+    out: str = ""
+    exit: int = 0
+
+    @classmethod
+    def create(cls, workdir: Path) -> Sandbox:
+        stubs = workdir / "stubs"
+        stubs.mkdir()
+        (stubs / "gh").write_text(GH_STUB)
+        (stubs / "gitleaks").write_text(GITLEAKS_STUB)
+        for stub in ("gh", "gitleaks"):
+            (stubs / stub).chmod(0o755)
+        local = subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True, check=True).stdout.split()
+        env = {key: value for key, value in os.environ.items() if key not in local and key != "XDG_STATE_HOME"}
+        env |= {
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "HOME": str(workdir),
+            "XDG_CONFIG_HOME": str(workdir),
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+            "STUB_DIR": str(stubs),
+            "PATH": f"{stubs}:{os.environ['PATH']}",
+            "CLAUDE_HOOK_SELFTEST": "",
+        }
+        return cls(workdir=workdir, env=env, failures=[], origin=workdir, clone=workdir, cwd=workdir)
+
+    @property
+    def stubs(self) -> Path:
+        return self.workdir / "stubs"
+
+    @property
+    def case(self) -> Path:
+        return self.workdir / f"case{self.case_number}"
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        done = subprocess.run(["git", *args], cwd=cwd or self.cwd, env=self.env, capture_output=True, text=True, check=False)
+        if done.returncode != 0:
+            raise RuntimeError(f"sandbox: git {' '.join(args)} failed: {done.stderr}")
+        return done.stdout.strip()
+
+    def fresh(self) -> None:
+        """A fresh origin and clone, on a feature branch one commit ahead of main, with no stub state left over."""
+        self.case_number += 1
+        self.origin = self.case / "owner" / "repo.git"
+        self.clone = self.case / "clone"
+        seed = self.case / "seed"
+        self.git("init", "-q", "--bare", "-b", "main", str(self.origin), cwd=self.workdir)
+        self.git("init", "-q", "-b", "main", str(seed), cwd=self.workdir)
+        (seed / "file").write_text("base\n")
+        self.git("add", "file", cwd=seed)
+        self.git("commit", "-q", "-m", "init", cwd=seed)
+        self.git("push", "-q", str(self.origin), "main", cwd=seed)
+        self.git("clone", "-q", str(self.origin), str(self.clone), cwd=self.workdir)
+        self.cwd = self.clone
+        self.git("checkout", "-q", "-b", "feature")
+        self.append("file", "feature")
+        self.git("commit", "-q", "-am", "feature work")
+        for leftover in [self.stubs / "calls", self.stubs / "title", self.stubs / "body", *self.stubs.glob("prs*.json")]:
+            leftover.unlink(missing_ok=True)
+
+    def append(self, name: str, line: str, cwd: Path | None = None) -> None:
+        path = (cwd or self.cwd) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as file:
+            file.write(f"{line}\n")
+
+    def commit(self, message: str) -> None:
+        self.append("file", message)
+        self.git("commit", "-q", "-am", message)
+
+    def run(self, *args: str, **env: str) -> None:
+        done = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), *args], cwd=self.cwd, env=self.env | env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False
+        )
+        self.out, self.exit = done.stdout.rstrip("\n"), done.returncode
+
+    def path(self) -> Path:
+        self.run("--path")
+        return Path(self.out)
+
+    def write_draft(self, text: str) -> None:
+        self.path().write_text(text)
+
+    def draft(self, title: str, body: str) -> None:
+        self.write_draft(f"{title}\n\n{fold(body)}\n")
+
+    def prs(self, records: str, head: str = "feature") -> None:
+        (self.stubs / ("prs.json" if head == "feature" else f"prs-{head}.json")).write_text(records)
+
+    def stub_file(self, name: str) -> str | None:
+        path = self.stubs / name
+        return path.read_text().rstrip("\n") if path.exists() else None
+
+    def calls(self) -> list[str]:
+        return (self.stub_file("calls") or "").splitlines()
+
+    def forget_calls(self) -> None:
+        (self.stubs / "calls").unlink(missing_ok=True)
+
+    def fail(self, message: str) -> None:
+        self.failures.append(f"FAIL {message}")
+
+    def want_exit(self, name: str, want: int) -> None:
+        if self.exit != want:
+            self.fail(f"{name}: want_exit={want} got_exit={self.exit} :: {self.out}")
+
+    def want_out(self, name: str, needle: str) -> None:
+        if needle not in self.out:
+            self.fail(f"{name}: output missing {needle!r} :: {self.out}")
+
+    def called(self, name: str, prefix: str) -> None:
+        if not any(call.startswith(prefix) for call in self.calls()):
+            self.fail(f"{name}: gh {prefix} was not called :: {self.calls()}")
+
+    def not_called(self, name: str, prefix: str) -> None:
+        if any(call.startswith(prefix) for call in self.calls()):
+            self.fail(f"{name}: gh {prefix} was called :: {self.calls()}")
+
+    def origin_feature(self) -> str:
+        return subprocess.run(["git", "-C", str(self.origin), "rev-parse", "-q", "--verify", "refs/heads/feature"], env=self.env, capture_output=True, text=True, check=False).stdout.strip()
+
+    def pushed(self, name: str) -> None:
+        if self.origin_feature() != self.git("rev-parse", "HEAD"):
+            self.fail(f"{name}: origin's feature is not HEAD")
+
+    def not_pushed(self, name: str) -> None:
+        if self.origin_feature() == self.git("rev-parse", "HEAD"):
+            self.fail(f"{name}: origin's feature was pushed")
+
+
+def fold(text: str) -> str:
+    """A draft body as land requires it: one `<details>` fold around the text."""
+    return f"<details>\n<summary>M</summary>\n\n{text}\n</details>"
+
+
+def pr_record(number: int, state: str, title: str = "T", body: str = "", base: str = "main", auto_merge: object = None) -> str:
+    """One PR as `gh pr list` prints it, in a JSON list."""
+    return json.dumps([{"number": number, "state": state, "title": title, "body": body, "baseRefName": base, "autoMergeRequest": auto_merge}])
+
+
+def state_selftests(box: Sandbox) -> None:
+    box.run("--state")
+    box.want_exit("--state outside a repo", 1)
+    if box.out:
+        box.fail(f"--state outside a repo printed :: {box.out}")
+
+    box.fresh()
+    box.run("--state")
+    box.want_exit("--state on a fresh branch", 0)
+    for needle in ["draft=no", "landed=no", "stale=no", "draft_changed=no", "unlanded=1", "workflows=no", "pr_failed=no", "default=no"]:
+        box.want_out(f"--state on a fresh branch, {needle}", needle)
+    box.want_out("--state path", f"path={box.workdir}/.local/state/git-land{box.clone}/feature/pr.md")
+    box.run("--state", XDG_STATE_HOME=str(box.workdir / "xdg"))
+    box.want_out("--state path under XDG_STATE_HOME", f"path={box.workdir}/xdg/git-land{box.clone}/feature/pr.md")
+    box.git("checkout", "-q", "main")
+    box.run("--state")
+    box.want_out("--state on the default branch", "default=yes")
+    box.git("remote", "set-head", "origin", "--delete")
+    box.run("--state")
+    box.want_out("--state with no origin/HEAD", "default=unknown")
+    box.git("checkout", "-q", "feature")
+    box.run("--state")
+    box.want_out("--state off the default with no origin/HEAD", "default=unknown")
+    box.git("checkout", "-q", "--detach")
+    box.run("--state")
+    box.want_exit("--state on a detached HEAD", 1)
+    box.git("checkout", "-q", "feature")
+    box.git("remote", "rename", "origin", "elsewhere")
+    box.run("--state")
+    box.want_exit("--state with no origin", 1)
+    box.git("remote", "rename", "elsewhere", "origin")
+
+    box.run("--path")
+    box.want_exit("--path", 0)
+    if not (box.out.startswith("/") and "/git-land/" in box.out and box.out.endswith("/feature/pr.md") and Path(box.out).parent.is_dir()):
+        box.fail(f"--path printed {box.out}")
+
+
+def refusal_selftests(box: Sandbox) -> None:
+    box.run()
+    box.want_exit("no PR and no draft", 1)
+    box.want_out("no PR and no draft names --path", "git land --path")
+    box.not_pushed("no PR and no draft")
+
+    box.draft("Add feature", "Why and how.")
+    box.append("file", "dirty")
+    box.run()
+    box.want_exit("dirty tree", 1)
+    box.want_out("dirty tree", "uncommitted changes")
+    box.not_pushed("dirty tree")
+    box.git("checkout", "-q", "--", "file")
+
+    box.run(GH_AUTH_EXIT="1")
+    box.want_exit("gh can't read the host", 1)
+    box.want_out("gh can't read the host", "Josh pushes by hand")
+    box.not_pushed("gh can't read the host")
+
+    box.write_draft("just a title\nno blank line\n")
+    box.run()
+    box.want_exit("misshapen draft", 1)
+    box.want_out("misshapen draft", "blank line")
+    box.not_pushed("misshapen draft")
+
+    # The body is one fold, and nothing outside it.
+    for name, body in [
+        ("text before the fold", f"Closes #12\n\n{fold('Body.')}"),
+        ("text after the fold", f"{fold('Body.')}\nAfterthought."),
+        ("no fold at all", "Body."),
+        ("no summary", "<details>\n\nBody.\n</details>"),
+        ("text between two folds", f"{fold('One.')}\nBetween.\n{fold('Two.')}"),
+        ("a fold never closed", "<details>\n<summary>M</summary>\n\nBody."),
+        ("an inner fold left open", "<details>\n<summary>M</summary>\n<details>\nBody.\n</details>"),
+    ]:
+        box.write_draft(f"T\n\n{body}\n")
+        box.run()
+        box.want_exit(name, 1)
+        box.want_out(name, "move that text into the fold")
+        box.not_pushed(name)
+    box.write_draft(
+        "T\n\n\n<details open>\n<summary>M</summary>\r\n\nCloses #12, and `</details>` inline.\n\n<details>\n<summary>Log</summary>\nnested\n</details>\n</details>  \n\n\n"
+    )
+    box.run()
+    name = "one fold with a nested one, blank edges, and an inline tag"
+    box.want_exit(name, 0)
+    box.pushed(name)
+
+
+def open_pr_selftests(box: Sandbox) -> None:
+    box.fresh()
+    box.draft("Add feature", "Why and how.")
+    box.run()
+    box.want_exit("first land", 0)
+    box.pushed("first land")
+    box.called("first land", "pr create --repo localhost/owner/repo --head feature --base main --draft")
+    if box.stub_file("title") != "Add feature":
+        box.fail(f"first land title: {box.stub_file('title')}")
+    if box.stub_file("body") != section(fold("Why and how.")):
+        box.fail(f"first land body: {box.stub_file('body')}")
+    box.run("--state")
+    for needle in ["landed=yes", "draft_changed=no", "unlanded=0"]:
+        box.want_out(f"--state after landing, {needle}", needle)
+
+    # An open PR: the draft decides what is edited, and Josh's text survives.
+    box.prs(pr_record(7, "OPEN", title="Josh retitled", body=f"Josh opener\r\n{START_MARKER}\r\nWhy and how.\r\n{END_MARKER}\r\nJosh footer"))
+    box.commit("more")
+    box.forget_calls()
+    box.run()
+    box.want_exit("unchanged draft", 0)
+    box.pushed("unchanged draft")
+    box.not_called("unchanged draft", "pr edit")
+    box.not_called("unchanged draft", "pr create")
+
+    box.draft("Add feature", "A better body.")
+    box.commit("again")
+    box.forget_calls()
+    box.run()
+    box.want_exit("body changed", 0)
+    box.called("body changed", "pr edit 7 --repo localhost/owner/repo")
+    if box.stub_file("title") is not None:
+        box.fail(f"body changed: title was sent :: {box.stub_file('title')}")
+    body = (box.stub_file("body") or "").replace("\r", "")
+    if body != f"Josh opener\n{section(fold('A better body.'))}\nJosh footer":
+        box.fail(f"body changed: body was :: {body}")
+
+    box.draft("Add the feature properly", "A better body.")
+    box.forget_calls()
+    box.run()
+    box.want_exit("title changed", 0)
+    if box.stub_file("title") != "Add the feature properly":
+        box.fail("title changed: title not sent")
+
+    box.prs(pr_record(7, "OPEN", body="Josh only"))
+    box.draft("Add the feature properly", "Body three.")
+    box.forget_calls()
+    box.run()
+    box.want_exit("no markers in the live body", 0)
+    if box.stub_file("body") != f"Josh only\n\n{section(fold('Body three.'))}":
+        box.fail(f"no markers: body was :: {box.stub_file('body')}")
+
+    # A body far larger than a pipe's buffer, which a check reading it through a pipe into an
+    # early-exiting reader once misread as having no markers, appending a second section.
+    padding = "0" * 200_000
+    box.prs(pr_record(7, "OPEN", body=f"Josh opener\n{START_MARKER}\nBody three.\n{END_MARKER}\n{padding}"))
+    box.draft("Add the feature properly", "Body four.")
+    box.forget_calls()
+    box.run()
+    box.want_exit("markers in a large live body", 0)
+    body = box.stub_file("body") or ""
+    if body != f"Josh opener\n{section(fold('Body four.'))}\n{padding}":
+        box.fail(f"markers in a large live body: body has {body.split(chr(10)).count(START_MARKER)} start markers")
+
+    # No local draft: the PR's own text becomes the draft, and the PR is left alone.
+    for name, body in [("no local draft", f"x\n{START_MARKER}\nLive text.\n{END_MARKER}"), ("no local draft, large live body", f"x\n{START_MARKER}\nLive text.\n{END_MARKER}\n{padding}")]:
+        box.prs(pr_record(7, "OPEN", title="From elsewhere", body=body))
+        path = box.path()
+        path.unlink()
+        (path.parent / "landed.md").unlink()
+        box.commit(name)
+        box.forget_calls()
+        box.run()
+        box.want_exit(name, 0)
+        box.not_called(name, "pr edit")
+        if path.read_text() != "From elsewhere\n\nLive text.\n":
+            box.fail(f"{name}: wrote {len(path.read_text())} characters :: {path.read_text()[:200]}")
+        box.run("--state")
+        box.want_out(f"{name}, then --state", "draft_changed=no")
+
+    # Auto-merge armed: refuse before pushing.
+    box.prs(pr_record(7, "OPEN", auto_merge={"enabledAt": "x"}))
+    box.commit("armed")
+    box.run()
+    box.want_exit("auto-merge armed", 1)
+    box.want_out("auto-merge armed", "turn it off")
+    box.not_pushed("auto-merge armed")
+
+
+def closed_pr_selftests(box: Sandbox) -> None:
+    # A closed PR that is this branch's: its head is in HEAD's history.
+    box.fresh()
+    box.draft("T", "B")
+    box.git("push", "-q", "-u", "origin", "feature")
+    box.git("update-ref", "refs/pull/3/head", box.git("rev-parse", "HEAD"), cwd=box.origin)
+    box.prs(pr_record(3, "MERGED"))
+    box.commit("after")
+    box.run()
+    box.want_exit("merged PR of this branch", 1)
+    box.want_out("merged PR of this branch", "#3 is merged")
+    box.not_pushed("merged PR of this branch")
+
+    # A closed PR whose last commit this clone never pulled still counts as this branch's.
+    box.fresh()
+    box.draft("T", "B")
+    box.git("push", "-q", "-u", "origin", "feature")
+    other = box.workdir / f"other{box.case_number}"
+    box.git("clone", "-q", "-b", "feature", str(box.origin), str(other))
+    box.append("file", "bot", cwd=other)
+    box.git("commit", "-q", "-am", "autofix", cwd=other)
+    box.git("push", "-q", "origin", "feature", cwd=other)
+    box.git("update-ref", "refs/pull/4/head", box.git("rev-parse", "HEAD", cwd=other), cwd=box.origin)
+    box.prs(pr_record(4, "CLOSED"))
+    box.run()
+    box.want_exit("closed PR with an unpulled head", 1)
+    box.want_out("closed PR with an unpulled head", "#4 is closed")
+
+    # A closed PR from an earlier branch of the same name shares nothing, so it counts as no PR.
+    box.fresh()
+    seed = box.case / "seed"
+    box.git("checkout", "-q", "-b", "old", cwd=seed)
+    box.append("file", "old", cwd=seed)
+    box.git("commit", "-q", "-am", "old", cwd=seed)
+    box.git("push", "-q", str(box.origin), "old", cwd=seed)
+    box.git("update-ref", "refs/pull/2/head", box.git("rev-parse", "HEAD", cwd=seed), cwd=box.origin)
+    box.git("update-ref", "-d", "refs/heads/old", cwd=box.origin)
+    box.prs(pr_record(2, "MERGED", title="Old"))
+    box.draft("New", "Fresh body.")
+    box.run()
+    box.want_exit("closed PR from an earlier branch", 0)
+    box.called("closed PR from an earlier branch", "pr create")
+
+
+def land_dir_selftests(box: Sandbox) -> None:
+    # A land directory left by an earlier branch of the same name.
+    box.fresh()
+    path = box.path()
+    box.git("checkout", "-q", "-b", "scratch", "main")
+    box.append("other", "unrelated")
+    box.git("add", "other")
+    box.git("commit", "-q", "-m", "unrelated")
+    (path.parent / "pushed").write_text(f"{box.git('rev-parse', 'HEAD')}\n")
+    box.git("checkout", "-q", "feature")
+    path.write_text("Old title\n\nOld body.\n")
+    box.run("--state")
+    for needle in ["stale=yes", "landed=no", "draft_changed=yes"]:
+        box.want_out(f"earlier branch's directory, --state {needle}", needle)
+    box.run()
+    box.want_exit("earlier branch's directory", 1)
+    box.want_out("earlier branch's directory", "earlier branch")
+    if not (path.parent.with_name("feature.old") / "pr.md").is_file() or path.exists():
+        box.fail("earlier branch's directory was not moved aside")
+    box.not_pushed("earlier branch's directory")
+
+    # A PR that fails to open: pushed, but not landed, so landing again opens it.
+    box.fresh()
+    box.draft("Add feature", "Why and how.")
+    box.run(GH_CREATE_EXIT="1")
+    box.want_exit("the PR fails to open", 1)
+    box.pushed("the PR fails to open")
+    box.run("--state")
+    for needle in ["landed=no", "pr_failed=yes", "unlanded=0", "stale=no"]:
+        box.want_out(f"the PR fails to open, --state {needle}", needle)
+    box.forget_calls()
+    box.run()
+    box.want_exit("the PR opens on the retry", 0)
+    box.called("the PR opens on the retry", "pr create")
+    box.run("--state")
+    for needle in ["landed=yes", "pr_failed=no"]:
+        box.want_out(f"the PR opens on the retry, --state {needle}", needle)
+
+    # A land directory left in the git directory moves to the state directory.
+    box.fresh()
+    old = Path(box.git("rev-parse", "--absolute-git-dir")) / "land" / "feature"
+    old.mkdir(parents=True)
+    (old / "pr.md").write_text("old draft\n")
+    box.run("--path")
+    if not Path(box.out).is_file() or Path(box.out).read_text() != "old draft\n":
+        box.fail(f"old land directory: --path printed {box.out}, without the old draft")
+    if old.exists():
+        box.fail("old land directory: still in the git directory")
+
+
+def scan_selftests(box: Sandbox) -> None:
+    box.fresh()
+    box.draft("T", "B")
+    box.commit("key LEAKME")
+    box.append("other", "clean")
+    box.git("add", "other")
+    box.git("commit", "-q", "-m", "clean")
+    box.run()
+    box.want_exit("secret in range", 1)
+    box.want_out("secret in range", "LEAKME")
+    box.not_pushed("secret in range")
+
+    box.fresh()
+    box.draft("T", "B")
+    box.append(".github/workflows/ci.yml", "on: push")
+    box.append("sub/action.yaml", "runs: {}")
+    box.git("add", ".github", "sub")
+    box.git("commit", "-q", "-m", "workflows")
+    box.run("--state")
+    box.want_out("--state with a workflow file unlanded", "workflows=yes")
+    box.run()
+    box.want_exit("workflow file", 1)
+    box.want_out("workflow file lists ci.yml", ".github/workflows/ci.yml")
+    box.want_out("workflow file lists action.yaml", "sub/action.yaml")
+    box.want_out("workflow file names the flag", "git land --workflows")
+    box.not_pushed("workflow file")
+    box.run("--workflows")
+    box.want_exit("workflow file with --workflows", 0)
+    box.pushed("workflow file with --workflows")
+
+
+def remote_selftests(box: Sandbox) -> None:
+    # A fork: push, open nothing.
+    box.fresh()
+    box.run(GH_FORK="true")
+    box.want_exit("fork", 0)
+    box.pushed("fork")
+    box.not_called("fork", "pr ")
+
+    # A fork whose origin lags upstream: upstream's commits are in the range.
+    box.fresh()
+    upstream = box.case / "upstream.git"
+    up = box.case / "up"
+    box.git("clone", "-q", "--bare", str(box.origin), str(upstream))
+    box.git("clone", "-q", str(upstream), str(up))
+    box.append(".github/workflows/up.yml", "on: push", cwd=up)
+    box.git("add", ".github", cwd=up)
+    box.git("commit", "-q", "-m", "upstream workflow", cwd=up)
+    box.git("push", "-q", "origin", "main", cwd=up)
+    box.git("remote", "add", "upstream", str(upstream))
+    box.git("fetch", "-q", "upstream")
+    box.git("merge", "-q", "--no-edit", "upstream/main")
+    box.run(GH_FORK="true")
+    box.want_exit("fork behind upstream", 1)
+    box.want_out("fork behind upstream", ".github/workflows/up.yml")
+
+    # Non-fast-forward: someone else pushed the branch.
+    box.fresh()
+    box.draft("T", "B")
+    box.git("push", "-q", "-u", "origin", "feature")
+    other = box.workdir / f"other{box.case_number}"
+    box.git("clone", "-q", "-b", "feature", str(box.origin), str(other))
+    box.append("file", "bot", cwd=other)
+    box.git("commit", "-q", "-am", "autofix", cwd=other)
+    box.git("push", "-q", "origin", "feature", cwd=other)
+    box.commit("mine")
+    box.prs(pr_record(9, "OPEN"))
+    box.run()
+    box.want_exit("non-fast-forward", 1)
+    box.want_out("non-fast-forward", "git pull --ff")
+
+    # The default branch: push, open no PR.
+    box.fresh()
+    box.git("checkout", "-q", "main")
+    box.commit("direct")
+    box.run()
+    box.want_exit("default branch", 0)
+    if box.git("rev-parse", "main", cwd=box.origin) != box.git("rev-parse", "HEAD"):
+        box.fail("default branch: not pushed")
+    box.not_called("default branch", "pr list")
+
+
+def stacked_selftests(box: Sandbox) -> None:
+    def stacked() -> None:
+        box.fresh()
+        box.git("checkout", "-q", "-b", "parent", "main")
+        box.append("other", "parent")
+        box.git("add", "other")
+        box.git("commit", "-q", "-m", "parent")
+        box.git("checkout", "-q", "feature")
+        box.git("config", "branch.feature.gh-merge-base", "parent")
+        box.draft("Stacked", "On parent.")
+
+    stacked()
+    box.run()
+    box.want_exit("stacked on a parent not on origin", 1)
+    box.want_out("stacked on a parent not on origin", "parent lands first")
+    box.not_pushed("stacked on a parent not on origin")
+
+    stacked()
+    box.git("push", "-q", "origin", "parent")
+    box.run()
+    box.want_exit("stacked on a parent", 0)
+    box.called("stacked on a parent", "pr create --repo localhost/owner/repo --head feature --base parent --draft")
+
+    stacked()
+    box.git("push", "-q", "origin", "parent")
+    box.prs('[{"number":5,"state":"MERGED","baseRefName":"main"},{"number":8,"state":"OPEN","baseRefName":"main"}]', head="parent")
+    name = "stacked on a parent whose name was reused after it merged"
+    box.run()
+    box.want_exit(name, 0)
+    box.called(name, "pr create --repo localhost/owner/repo --head feature --base parent --draft")
+
+    # The parent merged: the PR targets what the parent merged into, and the branch is told to merge it in.
+    stacked()
+    seed = box.case / "seed"
+    box.git("commit", "-q", "--allow-empty", "-m", "parent, squashed", cwd=seed)
+    box.git("push", "-q", str(box.origin), "main", cwd=seed)
+    box.prs('[{"number":5,"state":"MERGED","baseRefName":"main"}]', head="parent")
+    box.run()
+    box.want_exit("stacked on a merged parent", 0)
+    box.called("stacked on a merged parent", "pr create --repo localhost/owner/repo --head feature --base main --draft")
+    box.want_out("stacked on a merged parent", "merge origin/main into this branch")
+
+    stacked()
+    box.git("checkout", "-q", "-b", "middle", "parent")
+    box.git("push", "-q", "origin", "middle")
+    box.git("checkout", "-q", "feature")
+    box.prs('[{"number":5,"state":"MERGED","baseRefName":"middle"}]', head="parent")
+    name = "stacked on a parent merged into another stacked branch"
+    box.run()
+    box.want_exit(name, 0)
+    box.called(name, "pr create --repo localhost/owner/repo --head feature --base middle --draft")
+    box.not_called(name, "pr list --repo localhost/owner/repo --head main")
+
+    # An open PR on a merged parent moves to what the parent merged into; one set by hand stays.
+    stacked()
+    box.git("push", "-q", "origin", "parent")
+    box.prs('[{"number":5,"state":"MERGED","baseRefName":"main"}]', head="parent")
+    box.prs(pr_record(7, "OPEN", title="Stacked", base="parent"))
+    box.run()
+    box.want_exit("open PR on a merged parent", 0)
+    box.called("open PR on a merged parent", "pr edit 7 --repo localhost/owner/repo --base main")
+
+    stacked()
+    box.git("push", "-q", "origin", "parent")
+    box.prs(pr_record(7, "OPEN", title="Stacked", base="elsewhere"))
+    box.run()
+    box.want_exit("open PR with a base set by hand", 0)
+    box.not_called("open PR with a base set by hand", "pr edit 7 --repo localhost/owner/repo --base")
+
+
+def selftest() -> int:
+    failures = core_selftests()
+    with tempfile.TemporaryDirectory() as scratch:
+        box = Sandbox.create(Path(scratch).resolve())
+        state_selftests(box)
+        refusal_selftests(box)
+        open_pr_selftests(box)
+        closed_pr_selftests(box)
+        land_dir_selftests(box)
+        scan_selftests(box)
+        remote_selftests(box)
+        stacked_selftests(box)
+        failures += box.failures
+
+        # Arguments are checked before anything runs: one form at a time, nothing unknown, and no
+        # abbreviation of a flag. Run outside any repo, so a parser that let one through refuses
+        # rather than landing whatever repo the tests run from.
+        for args in (["--path", "--state"], ["bogus"], ["--workflow"], ["--work"]):
+            usage = subprocess.run([sys.executable, __file__, *args], cwd=box.workdir, capture_output=True, text=True, env=box.env, check=False)
+            if usage.returncode != 2 or "usage" not in usage.stderr:
+                failures.append(f"FAIL want=2 usage for {args} :: got={usage.returncode} {usage.stderr}")
+
+    for failure in failures:
+        print(failure)
+    if not failures:
+        print(f"{Path(__file__).name}: all self-tests passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

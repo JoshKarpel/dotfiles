@@ -72,7 +72,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol, TextIO
@@ -392,28 +392,19 @@ def execute_gh(args: Sequence[str]) -> GhResult:
 class Gh:
     """Runs gh, returning its stdout alone, so nothing gh writes to stderr is parsed.
 
-    Under an agent, gh 2.105.0 writes a hint to stderr after a successful `pr view`, `run view`,
-    or PR read through `gh api`, and no setting turns it off. A failure's stderr goes to the
-    caller in `GhError`; a success's goes to `err` once per distinct message, since the poll would
-    otherwise repeat the same hint every interval, and says it changes nothing, so Claude can pass
-    it on without acting on it.
+    A failure's stderr goes to the caller in `GhError`. A success's is dropped: under an agent,
+    gh 2.105.0 writes a hint to stderr after a successful `pr view`, `run view`, or PR read through
+    `gh api`, recommending `gh event listen`, which this script already runs, and no setting turns
+    the hint off. `err` is where callers report the failures they recover from.
     """
 
     execute: Callable[[Sequence[str]], GhResult]
     err: TextIO
-    seen: set[str] = field(default_factory=set)
 
     def __call__(self, *args: str) -> str:
         result = self.execute(args)
         if result.returncode != 0:
             raise GhError(result.stderr)
-        note = result.stderr.rstrip("\n")
-        if note and note not in self.seen:
-            self.seen.add(note)
-            self.err.write(
-                "gh wrote this to stderr on a call that succeeded. It changes nothing here, and this script still does the waiting; mention it to Josh if it is news:\n"
-                f"{note}\n"
-            )
         return result.stdout
 
 
@@ -999,12 +990,8 @@ def selftest() -> int:
         t(4, 'build has been on step "test"', stuck)
         t(4, "at most 10s", stuck)
         # gh's hint on a successful call stays out of what the script parses (every case above
-        # would fail on it otherwise), and reaches the output once, however many calls print it:
-        # here one `pr view` and four `run view`s.
-        hints = drive(stuck).err.count("\nhint:")
-        if hints != 1:
-            failures.append(f"FAIL want the hint shown once :: got it {hints} times")
-        t(4, "It changes nothing here", {"pr": open_pr, "checks": going})
+        # would fail on it otherwise) and out of what it prints.
+        t(4, "!hint:", stuck)
         t(1, "ci is failing on main too", {"pr": open_pr, "checks": failed, "latest": '[{"conclusion":"failure","url":"https://example.com/main"}]'})
         t(1, "!failing on main", {"pr": open_pr, "checks": failed, "latest": '[{"conclusion":"success","url":"https://example.com/main"}]'})
         t(
