@@ -635,9 +635,7 @@ def wait(options: Options, gh: Gh, git: Git, clock: Clock, listen: Callable[[str
     # Everything else prints only at exit, so without this line, flushed before the first poll, the
     # output file of a wait still running is empty, which Claude has read as a wait that exited
     # silently and then reported an exit no notification announced.
-    say(
-        f"Waiting up to {span(options.timeout)} on the checks for {short}. Until a verdict follows this line the wait is still running, and the harness re-invokes you when it exits, so there is nothing to check here before then."
-    )
+    say(f"Waiting up to {span(options.timeout)} on the checks for {short}...")
     out.flush()
 
     checks: list[Check] = []
