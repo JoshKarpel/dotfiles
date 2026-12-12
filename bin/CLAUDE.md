@@ -1,12 +1,8 @@
----
-paths:
-  - "bin/**"
----
 
 # Bash or Python for a `bin/` Script
 
 A script in `bin/` is either bash or a Python script run by `uv`
-(the PEP 723 shebang the repo `CLAUDE.md` describes).
+(the PEP 723 shebang the root `CLAUDE.md` describes).
 Choose by what the script does with data, not by how short it starts out.
 
 ## Bash Is for Glue
