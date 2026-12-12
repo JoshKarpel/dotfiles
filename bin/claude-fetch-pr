@@ -211,7 +211,7 @@ if [[ "${1:-}" == "--refresh" ]]; then
     exec 9>"$cache.lock"
     flock -n 9 || exit 0
   fi
-  pr=$(gh pr view --json number,url,state,isDraft,reviewDecision,statusCheckRollup 2>/dev/null |
+  pr=$(gh pr view --json number,url,state,statusCheckRollup 2>/dev/null |
   summarize_checks) || pr="{}"
   deployment=$(pr_deployment "$pr")
   if [[ -n "$deployment" ]]; then

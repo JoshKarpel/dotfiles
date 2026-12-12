@@ -21,23 +21,17 @@ cwd=$(echo "$data" | jq -r '.workspace.current_dir // .cwd // "."')
 branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 
 # The branch's open PR, from claude-fetch-pr rather than the payload's `pr`, which
-# Claude Code's own lookup leaves empty behind exe.dev's gh proxy. The review
-# state is a glyph: draft, awaiting review, approved, changes requested.
+# Claude Code's own lookup leaves empty behind exe.dev's gh proxy. Its checks are
+# a colored glyph: passed, still running, or failed.
 pr=$(claude-fetch-pr 2>/dev/null | jq -c 'select(.state == "OPEN")' 2>/dev/null)
 if [[ -n "$pr" ]]; then
   pr_number=$(jq -r '.number' <<<"$pr")
   pr_url=$(jq -r '.url' <<<"$pr")
   deploy_url=$(jq -r '.deployment.url // empty' <<<"$pr")
-  pr_review_state=$(jq -r '
-    if .isDraft then "◌"
-    elif .reviewDecision == "APPROVED" then "✓"
-    elif .reviewDecision == "CHANGES_REQUESTED" then "✗"
-    else "●" end' <<<"$pr")
-  # The checks as `ci` plus a glyph, so they don't read as a second review state.
   pr_checks=$(jq -r '
-    if .checks == "pass" then "\\033[32mci✓\\033[0m"
-    elif .checks == "pending" then "\\033[33mci…\\033[0m"
-    elif .checks == "fail" then "\\033[31mci✗\\033[0m"
+    if .checks == "pass" then "\\033[32m✓\\033[0m"
+    elif .checks == "pending" then "\\033[33m…\\033[0m"
+    elif .checks == "fail" then "\\033[31m✗\\033[0m"
     else empty end' <<<"$pr")
 fi
 
@@ -140,10 +134,11 @@ if [[ -n "${extra_pct:-}" ]]; then
   status+="${SEP}$(colorize "${extra_pct}" "extra:\$${extra_used}/\$${extra_limit}")"
 fi
 # The branch and its open PR as one segment, `branch #123 ✓ deploy`: the
-# branch and number link to the PR, and `deploy` to its newest live deployment.
+# branch and number link to the PR, the checks glyph to its checks page, and
+# `deploy` to its newest live deployment.
 if [[ -n "$branch" ]]; then
   if [[ -n "${pr_number:-}" ]]; then
-    branch_info="$(link "$pr_url" "${branch} #${pr_number}") ${pr_review_state}"
+    branch_info="$(link "$pr_url" "${branch} #${pr_number}")"
     if [[ -n "${pr_checks:-}" ]]; then
       branch_info+=" $(link "${pr_url}/checks" "$pr_checks")"
     fi
