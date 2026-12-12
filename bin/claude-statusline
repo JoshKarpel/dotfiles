@@ -14,7 +14,6 @@ fi
 data=$(cat)
 
 model=$(echo "$data" | jq -r '.model.display_name // "unknown"')
-context_pct=$(echo "$data" | jq -r '.context_window.used_percentage // 0' | cut -d. -f1)
 effort=$(echo "$data" | jq -r '.effort.level // empty')
 
 cwd=$(echo "$data" | jq -r '.workspace.current_dir // .cwd // "."')
@@ -110,7 +109,7 @@ link() {
   echo "\033]8;;$1\a$2\033]8;;\a"
 }
 
-status="${model}${effort:+ ${effort}} $(colorize "$context_pct" "ctx:${context_pct}%")"
+status="${model}${effort:+ ${effort}}"
 rate_limits=$(rate_limit 5h "${five_hour_pct%\%}" "${five_hour_remaining:-}")
 seven_day=$(rate_limit 7d "${seven_day_pct%\%}" "${seven_day_remaining:-}")
 rate_limits+="${rate_limits:+${seven_day:+ }}${seven_day}"
