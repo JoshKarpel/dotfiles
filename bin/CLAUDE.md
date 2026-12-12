@@ -55,6 +55,9 @@ and earlier is cheaper, since a port costs about as much as the script is long.
 - **Keep its interface byte for byte.**
   Other scripts parse output like `git land --state`'s `key=value` lines,
   so a port keeps its arguments, exit codes, and parsed output unchanged.
+  `argparse` accepts any unambiguous abbreviation of a flag unless the parser
+  sets `allow_abbrev=False`, which widens what a bash `case` accepted
+  and lets a shortened flag past a permission rule matching the full spelling.
   Grep `bin/` for the script's name before starting.
 - **Carry the self-tests over first, case for case.**
   They are the contract the port is checked against:
