@@ -605,6 +605,13 @@ def plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
+def span(duration: timedelta) -> str:
+    """A whole-minute duration in minutes and any other in seconds, so a short test deadline
+    doesn't read as `0m`."""
+    whole = math.floor(duration.total_seconds())
+    return f"{whole // 60}m" if whole % 60 == 0 and whole else f"{whole}s"
+
+
 def wait(options: Options, gh: Gh, git: Git, clock: Clock, listen: Callable[[str], None], out: TextIO) -> Exit:
     """Poll until a state that waiting longer won't change, or the deadline; print the verdict,
     the signals beside it, and what to do next. `listen` is given the PR's URL on every poll that
@@ -625,6 +632,11 @@ def wait(options: Options, gh: Gh, git: Git, clock: Clock, listen: Callable[[str
         return Exit.UNLANDED
     head = git.output("rev-parse", "HEAD")
     short = git.output("rev-parse", "--short", "HEAD")
+    # Everything else prints only at exit, so without this line, flushed before the first poll, the
+    # output file of a wait still running is empty, which Claude has read as a wait that exited
+    # silently and then reported an exit no notification announced.
+    say(f"Waiting up to {span(options.timeout)} on the checks for {short}...")
+    out.flush()
 
     checks: list[Check] = []
     conflicts = 0
@@ -934,6 +946,20 @@ def selftest() -> int:
         # Checks on a head GitHub hasn't moved to `HEAD` yet belong to the previous push.
         t(4, "hasn't reached", {"pr": pr_json("OPEN", "MERGEABLE", "0000000"), "checks": checks_json(check_json("ci", "pass", "SUCCESS"))})
         t(6, "MERGED", {"pr": pr_json("MERGED", "UNKNOWN", head)})
+        # The start line reaches the output file before the first poll, so a wait read mid-run shows
+        # itself running. A TextIOWrapper holds writes until flushed, as stdout to a file does.
+        raw = io.BytesIO()
+        buffered = io.TextIOWrapper(raw, encoding="utf-8")
+        before_poll: list[str] = []
+        answer = fake_gh({"pr": open_pr, "checks": checks_json(check_json("ci", "pending", "IN_PROGRESS"))})
+
+        def record(args: Sequence[str]) -> GhResult:
+            before_poll.append(raw.getvalue().decode())
+            return answer(args)
+
+        wait(Options(timedelta(seconds=900), timedelta(seconds=30), timedelta(0)), Gh(execute=record, err=io.StringIO()), git, FakeClock(), listened.append, buffered)
+        if not before_poll or f"Waiting up to 15m on the checks for {short}" not in before_poll[0]:
+            failures.append(f"FAIL want the start line flushed before the first poll :: got {before_poll[:1]}")
         # The listener follows the open PR it found, and isn't started on one there's no waiting on.
         drive({"pr": open_pr, "checks": checks_json(check_json("ci", "pending", "IN_PROGRESS"))})
         if listened != ["https://example.com/pull/7"]:
