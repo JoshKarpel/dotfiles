@@ -1,4 +1,3 @@
-
 # Bash or Python for a `bin/` Script
 
 A script in `bin/` is either bash or a Python script run by `uv`

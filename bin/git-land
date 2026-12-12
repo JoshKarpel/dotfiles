@@ -162,7 +162,9 @@ def section(body: str) -> str:
 def merge_body(live: str, marked: str) -> str:
     """The live body with the text between the land markers replaced by `marked`, or with `marked`
     appended where the body has no markers. Carriage returns, which GitHub's web editor writes, are
-    ignored when finding the markers and kept everywhere else."""
+    ignored when finding the markers and kept everywhere else. Trailing newlines are dropped first,
+    since the merged body ends in one and keeping the live body's would add a line every land."""
+    live = live.rstrip("\n")
     lines = live.split("\n")
     bare = [line.removesuffix("\r") for line in lines]
     if START_MARKER not in bare or END_MARKER not in bare:
@@ -337,6 +339,11 @@ class LandDir:
     def old(self) -> Path:
         return self.path.with_name(f"{self.path.name}.old")
 
+    def read(self, path: Path) -> str:
+        """A file here as UTF-8, byte for byte: `Path.read_text` would turn carriage returns into
+        newlines, so a draft would land as something other than what was written."""
+        return path.read_bytes().decode()
+
     def is_draft_landed(self) -> bool:
         """Whether the draft is byte for byte what was last landed; False where either is missing."""
         return self.draft.is_file() and self.landed.is_file() and self.draft.read_bytes() == self.landed.read_bytes()
@@ -357,9 +364,12 @@ class Branch:
         return pushed.is_file() and not self.git.is_ancestor(pushed.read_text().strip(), "HEAD")
 
     def move_aside(self) -> None:
-        if self.land_dir.old.exists():
-            shutil.rmtree(self.land_dir.old)
-        self.land_dir.path.rename(self.land_dir.old)
+        old = self.land_dir.old
+        if old.is_dir() and not old.is_symlink():
+            shutil.rmtree(old)
+        else:
+            old.unlink(missing_ok=True)
+        self.land_dir.path.rename(old)
 
     def default_state(self) -> str:
         """Whether this is the default branch, from refs/remotes/origin/HEAD (local, unlike the
@@ -450,7 +460,7 @@ def base_chain(branch: Branch, repo: str, default: str) -> list[str]:
 
 
 def check_draft(land_dir: LandDir) -> None:
-    if problem := draft_problem(land_dir.draft.read_text()):
+    if problem := draft_problem(land_dir.read(land_dir.draft)):
         raise Refused(f"the draft at {land_dir.draft} {problem}")
 
 
@@ -464,6 +474,8 @@ def scan_unlanded(branch: Branch, allows_workflows: bool) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        # A finding's line is quoted from the scanned file, which needn't be UTF-8.
+        errors="replace",
         check=False,
     )
     if scan.returncode != 0:
@@ -526,6 +538,8 @@ def land(branch: Branch, allows_workflows: bool) -> None:
         raise Refused(f"gh couldn't read {repo}. Claude: say so and stop.")
     meta = json.loads(viewed.stdout)
     is_fork = bool(meta["isFork"])
+    if not meta["defaultBranchRef"]:
+        raise Refused(f"{repo} has no default branch yet, so a PR would have nothing to target. Josh pushes the first branch by hand. Claude, stop here and say so.")
     default = str(meta["defaultBranchRef"]["name"])
 
     if is_fork or branch.name == default:
@@ -600,7 +614,7 @@ def edit_pr(number: int, repo: str, body: str, title: str | None) -> bool:
 
 def open_pr(branch: Branch, repo: str, base: str) -> None:
     land_dir = branch.land_dir
-    draft = land_dir.draft.read_text()
+    draft = land_dir.read(land_dir.draft)
     with tempfile.TemporaryDirectory() as scratch:
         body_file = Path(scratch) / "body.md"
         body_file.write_text(section(draft_body(draft)))
@@ -633,9 +647,9 @@ def update_pr(branch: Branch, repo: str, pr: PullRequest, chain: list[str]) -> N
         print(f"git land: pushed to #{pr.number}; its description is unchanged.")
         return
 
-    draft = land_dir.draft.read_text()
+    draft = land_dir.read(land_dir.draft)
     title = draft_title(draft)
-    changed_title = None if land_dir.landed.is_file() and draft_title(land_dir.landed.read_text()) == title else title
+    changed_title = None if land_dir.landed.is_file() and draft_title(land_dir.read(land_dir.landed)) == title else title
     if not edit_pr(pr.number, repo, merge_body(pr.body, section(draft_body(draft))), changed_title):
         raise Refused(f"pushed, but updating #{pr.number}'s description failed. Claude: land again to retry.")
     shutil.copyfile(land_dir.draft, land_dir.landed)
@@ -643,7 +657,9 @@ def update_pr(branch: Branch, repo: str, pr: PullRequest, chain: list[str]) -> N
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(prog="git land", usage="git land [--workflows | --path | --state]", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    # No abbreviations: `--workflow` passing as `--workflows` would get past the permission rule that
+    # asks Josh before a land carries workflow files, which matches the flag's full spelling.
+    parser = argparse.ArgumentParser(prog="git land", allow_abbrev=False, usage="git land [--workflows | --path | --state]", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     form = parser.add_mutually_exclusive_group()
     form.add_argument("--workflows", action="store_true", help="let the push carry changes to workflow files")
     form.add_argument("--path", action="store_true", help="print the path of this branch's PR draft")
@@ -759,6 +775,8 @@ def core_selftests() -> list[str]:
     check("merge_body appends to a body with no markers", merge_body("Josh only", marked), f"Josh only\n\n{marked}\n")
     check("merge_body appends to a body with one marker", merge_body(f"{START_MARKER}\nhalf", marked), f"{START_MARKER}\nhalf\n\n{marked}\n")
     check("merge_body of an empty body", merge_body("", marked), f"{marked}\n")
+    check("merge_body keeps one trailing newline, however many the live body has", merge_body(f"{marked}\n\n\n", marked), f"{marked}\n")
+    check("merge_body appends after a body ending in newlines", merge_body("Josh only\n\n", marked), f"Josh only\n\n{marked}\n")
     padding = "0" * 200_000
     check("merge_body of a large body", merge_body(f"{START_MARKER}\nOld.\n{END_MARKER}\n{padding}", marked), f"{marked}\n{padding}\n")
 
@@ -1364,11 +1382,13 @@ def selftest() -> int:
         stacked_selftests(box)
         failures += box.failures
 
-    # Arguments are checked before anything runs: one form at a time, and nothing unknown.
-    for args in (["--path", "--state"], ["bogus"]):
-        usage = subprocess.run([sys.executable, __file__, *args], capture_output=True, text=True, env={**os.environ, "CLAUDE_HOOK_SELFTEST": ""}, check=False)
-        if usage.returncode != 2 or "usage" not in usage.stderr:
-            failures.append(f"FAIL want=2 usage for {args} :: got={usage.returncode} {usage.stderr}")
+        # Arguments are checked before anything runs: one form at a time, nothing unknown, and no
+        # abbreviation of a flag. Run outside any repo, so a parser that let one through refuses
+        # rather than landing whatever repo the tests run from.
+        for args in (["--path", "--state"], ["bogus"], ["--workflow"], ["--work"]):
+            usage = subprocess.run([sys.executable, __file__, *args], cwd=box.workdir, capture_output=True, text=True, env=box.env, check=False)
+            if usage.returncode != 2 or "usage" not in usage.stderr:
+                failures.append(f"FAIL want=2 usage for {args} :: got={usage.returncode} {usage.stderr}")
 
     for failure in failures:
         print(failure)
