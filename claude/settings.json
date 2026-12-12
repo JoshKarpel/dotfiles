@@ -463,7 +463,6 @@
       "autoCompactWindow": "auto"
     }
   },
-  "autoCompactWindow": 500000,
   "promptSuggestionEnabled": false,
   "askUserQuestionTimeout": "never",
   "voice": {

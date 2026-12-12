@@ -14,7 +14,6 @@ fi
 data=$(cat)
 
 model=$(echo "$data" | jq -r '.model.display_name // "unknown"')
-context_pct=$(echo "$data" | jq -r '.context_window.used_percentage // 0' | cut -d. -f1)
 effort=$(echo "$data" | jq -r '.effort.level // empty')
 
 cwd=$(echo "$data" | jq -r '.workspace.current_dir // .cwd // "."')
@@ -22,18 +21,31 @@ cwd=$(echo "$data" | jq -r '.workspace.current_dir // .cwd // "."')
 branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 
 # The branch's open PR, from claude-fetch-pr rather than the payload's `pr`, which
-# Claude Code's own lookup leaves empty behind exe.dev's gh proxy. The review
-# state is a glyph: draft, awaiting review, approved, changes requested.
+# Claude Code's own lookup leaves empty behind exe.dev's gh proxy. Its checks are
+# a colored glyph: passed, still running, or failed.
 pr=$(claude-fetch-pr 2>/dev/null | jq -c 'select(.state == "OPEN")' 2>/dev/null)
 if [[ -n "$pr" ]]; then
   pr_number=$(jq -r '.number' <<<"$pr")
   pr_url=$(jq -r '.url' <<<"$pr")
   deploy_url=$(jq -r '.deployment.url // empty' <<<"$pr")
-  pr_review_state=$(jq -r '
-    if .isDraft then "◌"
-    elif .reviewDecision == "APPROVED" then "✓"
-    elif .reviewDecision == "CHANGES_REQUESTED" then "✗"
-    else "●" end' <<<"$pr")
+  pr_checks=$(jq -r '
+    if .checks == "pass" then "\\033[32m✓\\033[0m"
+    elif .checks == "pending" then "\\033[33m…\\033[0m"
+    elif .checks == "fail" then "\\033[31m✗\\033[0m"
+    else empty end' <<<"$pr")
+fi
+
+# What the branch holds that origin doesn't, with the symbols of starship's
+# git_status: `⇡2` for commits not yet landed, counted as `git land` counts them,
+# and `!3` for changed or untracked files.
+unlanded=$(git-land --state 2>/dev/null | sed -n 's/^unlanded=//p')
+changed=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+git_state=""
+if [[ -n "$unlanded" && "$unlanded" != 0 ]]; then
+  git_state+=" ⇡${unlanded}"
+fi
+if [[ -n "$changed" && "$changed" != 0 ]]; then
+  git_state+=" !${changed}"
 fi
 
 # The link that opens the session's directory in VS Code in the browser, on an
@@ -110,7 +122,7 @@ link() {
   echo "\033]8;;$1\a$2\033]8;;\a"
 }
 
-status="${model}${effort:+ ${effort}} $(colorize "$context_pct" "ctx:${context_pct}%")"
+status="${model}${effort:+ ${effort}}"
 rate_limits=$(rate_limit 5h "${five_hour_pct%\%}" "${five_hour_remaining:-}")
 seven_day=$(rate_limit 7d "${seven_day_pct%\%}" "${seven_day_remaining:-}")
 rate_limits+="${rate_limits:+${seven_day:+ }}${seven_day}"
@@ -122,17 +134,21 @@ if [[ -n "${extra_pct:-}" ]]; then
   status+="${SEP}$(colorize "${extra_pct}" "extra:\$${extra_used}/\$${extra_limit}")"
 fi
 # The branch and its open PR as one segment, `branch #123 ✓ deploy`: the
-# branch and number link to the PR, and `deploy` to its newest live deployment.
+# branch and number link to the PR, the checks glyph to its checks page, and
+# `deploy` to its newest live deployment.
 if [[ -n "$branch" ]]; then
   if [[ -n "${pr_number:-}" ]]; then
-    branch_info="$(link "$pr_url" "${branch} #${pr_number}") ${pr_review_state}"
+    branch_info="$(link "$pr_url" "${branch} #${pr_number}")"
+    if [[ -n "${pr_checks:-}" ]]; then
+      branch_info+=" $(link "${pr_url}/checks" "$pr_checks")"
+    fi
     if [[ -n "${deploy_url:-}" ]]; then
       branch_info+=" $(link "$deploy_url" deploy)"
     fi
   else
     branch_info="$branch"
   fi
-  status+="${SEP}${branch_info}"
+  status+="${SEP}${branch_info}${git_state}"
 fi
 if [[ -n "$vscode_url" ]]; then
   status+="${SEP}$(link "$vscode_url" vscode)"
