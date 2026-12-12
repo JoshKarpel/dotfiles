@@ -291,6 +291,18 @@ EOF
   [[ "$(cat "$stubs/body")" == "Josh only"$'\n\n'"$(section 'Body three.')" ]] ||
   fail "no markers: body was :: $(cat "$stubs/body")"
 
+  # A body far larger than a pipe's buffer: a check that reads it through a pipeline whose reader
+  # exits at the first match would kill the writer with SIGPIPE and, under pipefail, miss markers
+  # that are there, appending a second section.
+  padding=$(printf '%0200000d' 0)
+  prs '[{"number":7,"state":"OPEN","title":"T","autoMergeRequest":null,"body":"Josh opener\n<!-- land:start -->\nBody three.\n<!-- land:end -->\n'"$padding"'"}]'
+  draft "Add the feature properly" "Body four."
+  rm -f "$stubs/calls"
+  run
+  want_exit "markers in a large live body" 0
+  [[ "$(cat "$stubs/body")" == "Josh opener"$'\n'"$(section 'Body four.')"$'\n'"$padding" ]] ||
+  fail "markers in a large live body: body has $(grep -c -xF '<!-- land:start -->' "$stubs/body") start markers"
+
   # --- no local draft: the PR's own text becomes the draft, and the PR is left alone ---
   prs '[{"number":7,"state":"OPEN","title":"From elsewhere","autoMergeRequest":null,"body":"x\n<!-- land:start -->\nLive text.\n<!-- land:end -->"}]'
   path=$(CLAUDE_HOOK_SELFTEST= "$SELF" --path)
@@ -304,6 +316,15 @@ EOF
   [[ "$(cat "$path")" == $'From elsewhere\n\nLive text.' ]] || fail "no local draft: wrote :: $(cat "$path")"
   run --state
   want_out "no local draft, then --state" "draft_changed=no"
+
+  prs '[{"number":7,"state":"OPEN","title":"From elsewhere","autoMergeRequest":null,"body":"x\n<!-- land:start -->\nLive text.\n<!-- land:end -->\n'"$padding"'"}]'
+  rm -f "$path" "$(dirname "$path")/landed.md"
+  echo large >>file
+  git commit -q -am large
+  run
+  want_exit "no local draft, large live body" 0
+  [[ "$(cat "$path")" == $'From elsewhere\n\nLive text.' ]] ||
+  fail "no local draft, large live body: wrote $(wc -c <"$path") bytes"
 
   # --- auto-merge armed: refuse before pushing ---
   prs '[{"number":7,"state":"OPEN","title":"T","autoMergeRequest":{"enabledAt":"x"},"body":""}]'
@@ -718,9 +739,11 @@ fold_problem() {
 # section appended where the body has no markers. Carriage returns, which GitHub's web editor writes,
 # are ignored when finding the markers and kept everywhere else.
 merge_body() {
-  local live="$1" section="$2"
-  if printf '%s\n' "$live" | tr -d '\r' | grep -qxF "$START_MARKER" &&
-  printf '%s\n' "$live" | tr -d '\r' | grep -qxF "$END_MARKER"; then
+  local live="$1" section="$2" bare
+  bare=$(printf '%s' "$live" | tr -d '\r')
+  # Here-strings, not pipes: `grep -q` exits at its first match, so a writer piping a body larger
+  # than the pipe's buffer dies of SIGPIPE, and pipefail turns a found marker into a missing one.
+  if grep -qxF "$START_MARKER" <<<"$bare" && grep -qxF "$END_MARKER" <<<"$bare"; then
     printf '%s' "$live" | SECTION="$section" START="$START_MARKER" END="$END_MARKER" awk '
       { line = $0; sub(/\r$/, "", line) }
       line == ENVIRON["START"] && !done { printf "%s\n", ENVIRON["SECTION"]; skipping = 1; next }
@@ -738,12 +761,12 @@ merge_body() {
 marked_text() {
   local live
   live=$(printf '%s' "$1" | tr -d '\r')
-  if printf '%s\n' "$live" | grep -qxF "$START_MARKER"; then
-    printf '%s\n' "$live" | START="$START_MARKER" END="$END_MARKER" awk '
+  if grep -qxF "$START_MARKER" <<<"$live"; then
+    START="$START_MARKER" END="$END_MARKER" awk '
       $0 == ENVIRON["END"] { exit }
       inside { print }
       $0 == ENVIRON["START"] { inside = 1 }
-    '
+    ' <<<"$live"
   else
     printf '%s\n' "$live"
   fi
@@ -919,7 +942,7 @@ $push_output"
   fi
 
   # Only off a parent that merged: a base set any other way is someone's choice.
-  if [[ "$live_base" != "$base" ]] && sed '$d' <<<"$chain" | grep -qxF -- "$live_base"; then
+  if [[ "$live_base" != "$base" ]] && grep -qxF -- "$live_base" <<<"$(sed '$d' <<<"$chain")"; then
     gh pr edit "$number" --repo "$repo" --base "$base" ||
     die "pushed, but moving #$number off $live_base, which has merged, to $base failed. Claude: land again to retry."
     echo "git land: #$number targeted $live_base, which has merged, so it targets $base now."
