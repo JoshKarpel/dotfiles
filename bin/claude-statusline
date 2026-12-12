@@ -33,6 +33,25 @@ if [[ -n "$pr" ]]; then
     elif .reviewDecision == "APPROVED" then "✓"
     elif .reviewDecision == "CHANGES_REQUESTED" then "✗"
     else "●" end' <<<"$pr")
+  # The checks as `ci` plus a glyph, so they don't read as a second review state.
+  pr_checks=$(jq -r '
+    if .checks == "pass" then "\\033[32mci✓\\033[0m"
+    elif .checks == "pending" then "\\033[33mci…\\033[0m"
+    elif .checks == "fail" then "\\033[31mci✗\\033[0m"
+    else empty end' <<<"$pr")
+fi
+
+# What the branch holds that origin doesn't, with the symbols of starship's
+# git_status: `⇡2` for commits not yet landed, counted as `git land` counts them,
+# and `!3` for changed or untracked files.
+unlanded=$(git-land --state 2>/dev/null | sed -n 's/^unlanded=//p')
+changed=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+git_state=""
+if [[ -n "$unlanded" && "$unlanded" != 0 ]]; then
+  git_state+=" ⇡${unlanded}"
+fi
+if [[ -n "$changed" && "$changed" != 0 ]]; then
+  git_state+=" !${changed}"
 fi
 
 # The link that opens the session's directory in VS Code in the browser, on an
@@ -125,13 +144,16 @@ fi
 if [[ -n "$branch" ]]; then
   if [[ -n "${pr_number:-}" ]]; then
     branch_info="$(link "$pr_url" "${branch} #${pr_number}") ${pr_review_state}"
+    if [[ -n "${pr_checks:-}" ]]; then
+      branch_info+=" $(link "${pr_url}/checks" "$pr_checks")"
+    fi
     if [[ -n "${deploy_url:-}" ]]; then
       branch_info+=" $(link "$deploy_url" deploy)"
     fi
   else
     branch_info="$branch"
   fi
-  status+="${SEP}${branch_info}"
+  status+="${SEP}${branch_info}${git_state}"
 fi
 if [[ -n "$vscode_url" ]]; then
   status+="${SEP}$(link "$vscode_url" vscode)"

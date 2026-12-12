@@ -3,7 +3,9 @@
 # cache, for claude-statusline. Prints `{}` when the branch has no PR, and nothing
 # at all off a branch or before the first lookup lands. A PR with a successful
 # deployment (a preview or dev site) also carries `deployment`, the newest one's
-# `{environment, url}`.
+# `{environment, url}`, and one with checks carries `checks` in place of gh's
+# `statusCheckRollup`: `fail` if any failed, else `pending` if any is still
+# running, else `pass`.
 # Usage: claude-fetch-pr [--refresh]
 #
 # The status line renders every few seconds and a lookup takes over a second, so
@@ -102,6 +104,29 @@ EOF
   grep -q -- '-F owner=acme -F name=widgets -F number=7 ' "$stubs/gh.calls" ||
   { printf 'FAIL the deployment lookup did not address acme/widgets#7\n'; fails=1; }
 
+  # A check run passes on SUCCESS, NEUTRAL, or SKIPPED and is pending until COMPLETED; a
+  # commit status passes on SUCCESS and is pending while PENDING or EXPECTED. The raw
+  # rollup carries every run's URLs and timestamps, so only the summary is cached.
+  run() { printf '{"__typename":"CheckRun","status":"%s","conclusion":"%s"}' "$@"; }
+  context() { printf '{"__typename":"StatusContext","state":"%s"}' "$1"; }
+  # checks_case <desc> <want-checks> [rollup entries...]
+  checks_case() {
+    local desc=$1 want=$2 rollup got
+    shift 2
+    rollup=$(IFS=,; echo "$*")
+    STUB_PR_JSON="${PR%\}},\"statusCheckRollup\":[$rollup]}" t "$desc" "" yes --refresh
+    got=$(jq -r '.checks // "none"' "$cache")
+    [[ "$got" == "$want" ]] || { printf 'FAIL %s: want checks=%s got %s\n' "$desc" "$want" "$got"; fails=1; }
+    ! jq -e 'has("statusCheckRollup")' "$cache" >/dev/null ||
+    { printf 'FAIL %s: the raw rollup was cached\n' "$desc"; fails=1; }
+  }
+  checks_case "no checks leaves checks out" none
+  checks_case "finished checks pass" pass "$(run COMPLETED SUCCESS)" "$(run COMPLETED SKIPPED)" "$(context SUCCESS)"
+  checks_case "a running check is pending" pending "$(run COMPLETED SUCCESS)" "$(run IN_PROGRESS '')"
+  checks_case "an expected status is pending" pending "$(context EXPECTED)"
+  checks_case "a failure outranks a pending check" fail "$(run QUEUED '')" "$(run COMPLETED FAILURE)"
+  checks_case "an errored status fails" fail "$(context ERROR)"
+
   STUB_PR_JSON="$PR" STUB_DEPLOY_JSON="{\"data\":{\"repository\":{\"pullRequest\":{\"timelineItems\":{\"nodes\":[$(event broken FAILURE https://broken.example.com)]}}}}}" \
     t "a refresh with no successful deployment caches the PR alone" "" yes --refresh
   [[ "$(cat "$cache")" == "$PR" ]] || { printf 'FAIL failed-deployment refresh wrote %q\n' "$(cat "$cache")"; fails=1; }
@@ -154,6 +179,27 @@ pr_deployment() {
     | last // empty | {environment, url: .latestStatus.environmentUrl}' 2>/dev/null || true
 }
 
+# Replace the `statusCheckRollup` of gh pr view's JSON on stdin with a `checks`
+# summary, left out when the PR has no checks. A check run is an Actions job or an
+# app's check; a status context is a commit status, like pre-commit.ci's.
+summarize_checks() {
+  jq -c '
+    def outcome:
+      if .__typename == "StatusContext" then
+        if .state == "SUCCESS" then "pass"
+        elif .state == "PENDING" or .state == "EXPECTED" then "pending"
+        else "fail" end
+      elif .status != "COMPLETED" then "pending"
+      elif .conclusion == "SUCCESS" or .conclusion == "NEUTRAL" or .conclusion == "SKIPPED" then "pass"
+      else "fail" end;
+    [(.statusCheckRollup // [])[] | outcome] as $outcomes
+    | del(.statusCheckRollup)
+    | if $outcomes == [] then .
+      elif any($outcomes[]; . == "fail") then . + {checks: "fail"}
+      elif any($outcomes[]; . == "pending") then . + {checks: "pending"}
+      else . + {checks: "pass"} end'
+}
+
 branch=$(git symbolic-ref --short -q HEAD 2>/dev/null) || exit 0
 cache="$(git rev-parse --absolute-git-dir)/claude-pr/$branch.json"
 
@@ -165,7 +211,8 @@ if [[ "${1:-}" == "--refresh" ]]; then
     exec 9>"$cache.lock"
     flock -n 9 || exit 0
   fi
-  pr=$(gh pr view --json number,url,state,isDraft,reviewDecision 2>/dev/null) || pr="{}"
+  pr=$(gh pr view --json number,url,state,isDraft,reviewDecision,statusCheckRollup 2>/dev/null |
+  summarize_checks) || pr="{}"
   deployment=$(pr_deployment "$pr")
   if [[ -n "$deployment" ]]; then
     pr=$(jq -c --argjson deployment "$deployment" '. + {deployment: $deployment}' <<<"$pr")
