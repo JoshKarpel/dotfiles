@@ -113,14 +113,3 @@ exempting only that package:
 A Dependabot security update skips Dependabot's cooldown
 but not the package manager's,
 so the same exemption is what unblocks a security PR that failed to resolve.
-
-## Land
-
-Run the repo's full checks locally, then land through `git land`
-and wait with `claude-wait-checks`.
-The PR description says, per ecosystem, what moved;
-each major and the code it needed;
-what was deliberately left, and why;
-each cooldown exemption and the advisory behind it;
-and which Dependabot PRs this supersedes (`Supersedes #2, #9`).
-Closing those PRs is mine.
