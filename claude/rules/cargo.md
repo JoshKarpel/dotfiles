@@ -7,6 +7,7 @@ paths:
   - "**/.clippy.toml"
   - "**/rust-toolchain.toml"
   - "**/rust-toolchain"
+  - "**/.cargo/config.toml"
 ---
 
 # Cargo Project Configuration
@@ -62,16 +63,30 @@ without touching dependencies or reaching the network.
 
 ## Cooldown
 
-Stable cargo has no cooldown as of 1.100: recheck on each toolchain upgrade,
-and tell me when it gains one.
-Nightly has
-`cargo generate-lockfile -Zunstable-options --publish-time <yyyy-mm-ddThh:mm:ssZ>`,
-which resolves as of an absolute timestamp,
-not a relative window, and only regenerates the whole lockfile:
-`cargo update` and `cargo add` don't take it.
-Follow [rust-lang/cargo#5221](https://github.com/rust-lang/cargo/issues/5221)
-for a stable form, and check `cargo help generate-lockfile` on the toolchain
-in use before reaching for anything hand-rolled.
+Set the cooldown in the repo's `.cargo/config.toml`:
+
+```toml
+[registry]
+global-min-publish-age = "7 days"
+```
+
+- **Cargo before 1.100 ignores it silently,**
+  so set `rust-version = "1.100"` (or later) in each crate's `Cargo.toml`,
+  which makes an older toolchain refuse to build rather than resolve without it.
+- **It filters new resolution only.**
+  A version already in `Cargo.lock` stays put however young it is,
+  but a full `cargo update` fails when every release in a requirement's range
+  is too young or yanked; the error names the crate and suggests a requirement
+  that would resolve.
+- **There's no per-package exemption.**
+  To take a release inside the window (a security fix, your own crate),
+  re-resolve only the crates that need it:
+  `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate>`,
+  naming each with `-p`, so the rest of the lockfile keeps the cooldown.
+- **`cargo install` doesn't apply it**; the `[resolver]` settings cover
+  local development only.
+
+See [the `registry.global-min-publish-age` reference](https://doc.rust-lang.org/cargo/reference/config.html#registryglobal-min-publish-age).
 
 ## Formatting
 
