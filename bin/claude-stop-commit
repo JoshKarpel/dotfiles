@@ -105,7 +105,7 @@ CONTEXT="Pre-commit passed and this turn's changes are staged:
 
 $(git diff --cached --stat)
 
-Commit the staged changes now with \`git commit\`, with a message describing this step: a short imperative subject, then a body saying why if it isn't obvious. Turn-sized commits are fine; the squash merge keeps only the PR's title and body. Reply in one line, and hold the turn's report: the last check asks for it."
+Commit the staged changes now with \`git commit\`, with a message describing this step: a short imperative subject, then a body saying why if it isn't obvious, and no ticket or issue numbers: the squash merge keeps only the PR's title and body, so tracking goes there. Turn-sized commits are fine. Reply in one line, and hold the turn's report: the last check asks for it."
 
 jq -n --arg ctx "$CONTEXT" \
   '{systemMessage: "[claude-stop-commit] commit the turn", hookSpecificOutput: {hookEventName: "Stop", additionalContext: $ctx}}'
