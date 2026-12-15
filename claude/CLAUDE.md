@@ -33,6 +33,11 @@ This is a durable authorization: you needn't ask before any of it, in any sessio
 - Commit at the end of each turn that changed files, unless the turn ends on a question
   or an offer to me. The `claude-stop-commit` check asks for it once pre-commit has
   passed; write a message describing the step.
+- Every branch lands as a squash merge, so the PR's title and body are the record and
+  the individual commit messages don't outlive the merge. Keep tracking information (a
+  ticket or issue number, a tracker prefix like `ABC-123:`) out of commit messages, even
+  when I name one: it goes in the PR title or description, wherever the repo's
+  convention puts it. Plenty of work has no ticket, so don't ask for one or invent one.
 - Bring a branch up to date by merging the base branch in, never by rebasing, and don't
   amend a pushed commit, unless I ask for it explicitly. `git land` never force-pushes,
   so pushing a rewritten branch is mine.
