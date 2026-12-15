@@ -248,6 +248,8 @@
       "Read(**/.env*)",
       "Edit(**/.env*)",
       "Bash(*.env*)",
+      "Read(~/.aws/credentials*)",
+      "Bash(*.aws/credentials*)",
       "Edit(**/uv.lock)"
     ],
     "ask": [
