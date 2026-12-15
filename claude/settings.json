@@ -72,6 +72,7 @@
       "WebFetch(domain:www.without.help)",
       "Edit(//tmp/**)",
       "Read(//tmp/**)",
+      "Read(~/.aws/config)",
       "Bash(ls *)",
       "Bash(find *)",
       "Bash(which *)",
