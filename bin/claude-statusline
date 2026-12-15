@@ -35,17 +35,14 @@ if [[ -n "$pr" ]]; then
     else empty end' <<<"$pr")
 fi
 
-# What the branch holds that origin doesn't, with the symbols of starship's
-# git_status: `⇡2` for commits not yet landed, counted as `git land` counts them,
-# and `!3` for changed or untracked files.
+# Commits the branch holds that origin doesn't, counted as `git land` counts
+# them, as `⇡2` after starship's git_status symbol. There is deliberately no
+# changed-files count: `git status` takes index.lock while it refreshes the
+# index, and on a status line refresh that collides with a large merge.
 unlanded=$(git-land --state 2>/dev/null | sed -n 's/^unlanded=//p')
-changed=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
 git_state=""
 if [[ -n "$unlanded" && "$unlanded" != 0 ]]; then
   git_state+=" ⇡${unlanded}"
-fi
-if [[ -n "$changed" && "$changed" != 0 ]]; then
-  git_state+=" !${changed}"
 fi
 
 # The link that opens the session's directory in VS Code in the browser, on an

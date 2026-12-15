@@ -72,6 +72,7 @@
       "WebFetch(domain:www.without.help)",
       "Edit(//tmp/**)",
       "Read(//tmp/**)",
+      "Read(~/.aws/config)",
       "Bash(ls *)",
       "Bash(find *)",
       "Bash(which *)",
@@ -247,6 +248,8 @@
       "Read(**/.env*)",
       "Edit(**/.env*)",
       "Bash(*.env*)",
+      "Read(~/.aws/credentials*)",
+      "Bash(*.aws/credentials*)",
       "Edit(**/uv.lock)"
     ],
     "ask": [
