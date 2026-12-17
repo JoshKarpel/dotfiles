@@ -61,6 +61,9 @@ including when a prompt injection is steering.
   and `lambda list-functions` returns each function's environment variables.
   Expand a prefix against the tool's own list of operations
   (botocore's service models for the AWS CLI) before allowing it.
+  The `claude-redact-secrets` hook doesn't make such a read safe to allow:
+  a command that exits non-zero (`…; false`) skips it,
+  and one that extracts a bare value (`-o jsonpath=`) gives it no field to recognize.
 - **Check the flags that turn a reader into a runner or a writer.**
   `tar -t` runs commands through `--checkpoint-action=exec=`,
   and `aws … --endpoint-url` sends signed requests to any host.
