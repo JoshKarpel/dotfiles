@@ -64,6 +64,9 @@ including when a prompt injection is steering.
 - **Check the flags that turn a reader into a runner or a writer.**
   `tar -t` runs commands through `--checkpoint-action=exec=`,
   and `aws … --endpoint-url` sends signed requests to any host.
+  `kubectl --server` (or `-s`) sends the kubeconfig's bearer token to any host,
+  `--kubeconfig` and `--kuberc` name a file whose exec plugin runs any command,
+  and `kubectl config view --flatten` prints the credentials plain `view` redacts.
   Deny a flag like that, or narrow the allow so it can't appear.
 - **Check the sibling subcommands under the prefix.**
   `pre-commit *` includes `try-repo`, which runs hooks from any repository,
