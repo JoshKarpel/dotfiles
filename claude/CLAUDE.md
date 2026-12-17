@@ -121,6 +121,13 @@ This is a durable authorization: you needn't ask before any of it, in any sessio
   header per file, `grep -n pat a b c` (or `grep -rn pat dir`) prefixes each match with
   its file, and `wc -l a b c` counts each. For a substitution, run the inner command in a
   call of its own and use its output literally in the next.
+- Open a file to work on with the Read tool and change it with Edit, even where the harness
+  suggests `cat`, `sed`, or a heredoc instead. Only a Read loads the rules scoped to that
+  file's path, so an edit after shell-only exploration goes ahead without them. A scripted
+  rewrite garbles prose and backslashes without saying so (a sentence cut mid-word, doubled
+  backslashes in a heredoc), and a line-number `sed` hits the wrong line once an earlier
+  edit shifts it. `grep` to find things is fine, and so is a script for one mechanical
+  change across many files, with the diff read afterwards.
 - Read another clone, or another revision, without moving it: `git show <rev>:<path>`,
   `git grep <pattern> <rev>`, or `git worktree add --detach` into the scratchpad. A
   `git checkout` in a clone outside the session's repo switches what my editor, my other

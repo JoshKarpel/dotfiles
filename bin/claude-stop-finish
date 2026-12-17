@@ -128,7 +128,7 @@ MESSAGE="You made these changes this prompt:
 
 $CHANGES
 
-Before stopping, check this change-set for consistency: update anything it requires to stay in sync, e.g. CLAUDE.md, docs, changelogs, skills, justfile recipes, or code comments that describe what you changed. Keep it scoped to the change you already made (don't start new work or expand scope). Don't re-run checks that already passed.
+Before stopping, check this change-set for consistency: update anything it requires to stay in sync, e.g. CLAUDE.md, docs, changelogs, skills, justfile recipes, or code comments that describe what you changed. If the change renamed or reworded something, grep the repo for the old text, since a comment or doc still saying it is what this pass exists to catch. Keep it scoped to the change you already made (don't start new work or expand scope). Don't re-run checks that already passed.
 
 If you changed something, say in a sentence or two what and why. If nothing needed changing, reply with exactly \"Finishing pass: nothing to change.\" and nothing else. Either way, hold the turn's report: the last check asks for it."
 
