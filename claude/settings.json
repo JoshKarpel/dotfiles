@@ -160,7 +160,6 @@
       "Bash(gh run list *)",
       "Bash(gh run view *)",
       "Bash(gh run watch *)",
-      "Bash(uv run *)",
       "Bash(uv sync *)",
       "Bash(uv tree *)",
       "Bash(uv --version)",
