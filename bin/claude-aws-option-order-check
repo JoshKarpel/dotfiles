@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# PreToolUse hook: block an aws CLI call that puts a global option (--profile,
+# --region, --output, ...) before the service, and ask for it after the operation.
+# The aws allow rules in claude/settings.json match on `aws <service> <operation>`,
+# so `aws --profile x ec2 describe-instances` misses them, while the CLI accepts
+# global options anywhere: `aws ec2 describe-instances --profile x` runs the same.
+
+set -euo pipefail
+
+if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
+  sed -n '2,${/^#/!q;s/^# \{0,1\}//p;}' "$0"
+  exit 0
+fi
+if (($#)); then
+  echo "$(basename "$0"): takes no arguments; see --help" >&2
+  exit 2
+fi
+
+# CLAUDE_HOOK_SELFTEST: set this env var to run the hook's embedded self-tests. This
+# marker line is how `claude-hook-selftests` discovers participating hooks. The tests
+# drive the hook through its own stdin interface (exit 2 = block, 0 = allow).
+if [[ -n "${CLAUDE_HOOK_SELFTEST:-}" ]]; then
+  fails=0
+  t() {
+    local want="$1" cmd="$2" got
+    jq -cn --arg c "$cmd" '{tool_input: {command: $c}}' \
+      | CLAUDE_HOOK_SELFTEST= "$0" >/dev/null 2>&1 && got=0 || got=$?
+    [[ "$got" == "$want" ]] ||
+    { printf 'FAIL want=%s got=%s :: %s\n' "$want" "$got" "$cmd"; fails=1; }
+  }
+  t 2 'aws --profile prod ec2 describe-instances'
+  t 2 'aws --region us-west-2 sts get-caller-identity'
+  t 2 'aws --output=json s3 ls'
+  t 2 'timeout 30 aws --debug sts get-caller-identity'
+  t 2 'echo hi && aws --profile prod s3 ls'
+  t 2 'aws s3 ls; aws --region us-east-1 s3 ls'
+  t 2 'aws  --profile prod s3 ls'
+  t 0 'aws ec2 describe-instances --profile prod --region us-west-2'
+  t 0 'aws sts get-caller-identity'
+  t 0 'aws --version'
+  t 0 'aws help'
+  t 0 'awsume --profile prod'
+  t 0 'grep -r aws-cli --include=*.md .'
+  t 0 'ls -la'
+  if [[ "$fails" == 0 ]]; then
+    echo "$(basename "$0"): all self-tests passed"
+  fi
+  exit "$fails"
+fi
+
+INPUT=$(cat)
+COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command')
+
+# Every option token directly after an `aws` word, across a compound command.
+# `--version` is the one global option that is a whole command on its own.
+OPTIONS=$(echo "$COMMAND" | grep -oE '(^|[|;&(`[:space:]])aws[[:space:]]+-[^[:space:]]*' | awk '{print $NF}') || OPTIONS=""
+
+while IFS= read -r OPTION; do
+  if [[ -n "$OPTION" && "$OPTION" != --version ]]; then
+    echo "Put aws global options after the operation, as in 'aws ec2 describe-instances --profile prod --region us-west-2', not before the service ('$OPTION' here). The CLI accepts them anywhere, and the allow rules in settings.json match on 'aws <service> <operation>', so a leading option sends a read-only call to review instead of running it." >&2
+    exit 2
+  fi
+done <<< "$OPTIONS"
+
+exit 0
