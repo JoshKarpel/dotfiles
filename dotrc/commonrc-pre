@@ -34,6 +34,7 @@ export DOCKER_SCAN_SUGGEST=false
 export DO_NOT_TRACK=1          # universal opt-out (consoledonottrack.com)
 export CHECKPOINT_DISABLE=1    # HashiCorp version checks + checkpoint telemetry
 export HOMEBREW_NO_ANALYTICS=1 # Homebrew analytics (macOS)
+export FLY_SEND_METRICS=0      # flyctl usage analytics
 
 # skip Homebrew's confirmation prompt on install/upgrade/reinstall
 export HOMEBREW_NO_ASK=1
