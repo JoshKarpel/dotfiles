@@ -35,6 +35,7 @@ export DO_NOT_TRACK=1          # universal opt-out (consoledonottrack.com)
 export CHECKPOINT_DISABLE=1    # HashiCorp version checks + checkpoint telemetry
 export HOMEBREW_NO_ANALYTICS=1 # Homebrew analytics (macOS)
 export FLY_SEND_METRICS=0      # flyctl usage analytics
+export PI_TELEMETRY=0          # pi install telemetry, which ignores DO_NOT_TRACK
 
 # mise installs flyctl, so its own update check points at the wrong upgrade path
 export FLY_NO_UPDATE_CHECK=1
