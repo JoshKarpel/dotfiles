@@ -91,6 +91,33 @@ Cooldown support is arriving across package managers release by release,
 sometimes behind an unstable flag first, and a hand-rolled filter is
 a second resolver to maintain that goes stale the day the built-in one ships.
 
+## Turn Off Telemetry
+
+When adding a tool, find what it sends home (usage analytics, crash reports,
+update checks) and turn it off, working from the installed version, not memory.
+Scan the binary or package for environment variable names
+matching `TELEMETRY`, `ANALYTICS`, `METRICS`, or `TRACK`
+(`strings`, or `rg -uuu -a` so an npm install's `node_modules` isn't skipped),
+then read its `--help` or its source at that version for what each value does.
+
+- **`DO_NOT_TRACK=1` covers many tools, not all.**
+  Confirm the tool reads it; where it doesn't (flyctl, pi),
+  or where a tool-specific variable outranks it (`GH_TELEMETRY` in gh),
+  set the tool's own.
+- **Opt out at both layers: the machine and the project.**
+  The dotfiles' `dotrc/commonrc-pre` telemetry block covers every shell
+  on my machines, whatever the directory.
+  The project's own config (the `[env]` table in its `mise.toml`)
+  covers everyone else who works on it,
+  and any CI job that runs its tools through mise.
+  Each layer catches what the other misses, so the duplication is deliberate.
+- **A service doesn't read shell startup.**
+  A systemd unit or other daemon started outside a login shell
+  needs the opt-out on its own command line or in `Environment=`
+  (`code serve-web --disable-telemetry`).
+- **Turn off the update check when another installer owns the version**
+  (mise, a package manager): its prompt names the wrong way to upgrade.
+
 ## References
 
 - [Should You Use Upper Bound Version Constraints?](https://iscinumpy.dev/post/bound-version-constraints/)
