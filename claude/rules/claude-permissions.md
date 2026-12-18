@@ -70,6 +70,10 @@ including when a prompt injection is steering.
   `kubectl --server` (or `-s`) sends the kubeconfig's bearer token to any host,
   `--kubeconfig` and `--kuberc` name a file whose exec plugin runs any command,
   and `kubectl config view --flatten` prints the credentials plain `view` redacts.
+  `argocd --server` keeps the current context's token for the new host,
+  `--config` takes the host from a file while `ARGOCD_AUTH_TOKEN` still supplies the token,
+  and `argocd app diff --local` renders on this machine with kustomize build options
+  the server's settings supply, which can enable exec plugins.
   Deny a flag like that, or narrow the allow so it can't appear.
 - **Check the sibling subcommands under the prefix.**
   `pre-commit *` includes `try-repo`, which runs hooks from any repository,
