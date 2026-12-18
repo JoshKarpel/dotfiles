@@ -61,9 +61,19 @@ including when a prompt injection is steering.
   and `lambda list-functions` returns each function's environment variables.
   Expand a prefix against the tool's own list of operations
   (botocore's service models for the AWS CLI) before allowing it.
+  The `claude-redact-secrets` hook doesn't make such a read safe to allow:
+  a command that exits non-zero (`…; false`) skips it,
+  and one that extracts a bare value (`-o jsonpath=`) gives it no field to recognize.
 - **Check the flags that turn a reader into a runner or a writer.**
   `tar -t` runs commands through `--checkpoint-action=exec=`,
   and `aws … --endpoint-url` sends signed requests to any host.
+  `kubectl --server` (or `-s`) sends the kubeconfig's bearer token to any host,
+  `--kubeconfig` and `--kuberc` name a file whose exec plugin runs any command,
+  and `kubectl config view --flatten` prints the credentials plain `view` redacts.
+  `argocd --server` keeps the current context's token for the new host,
+  `--config` takes the host from a file while `ARGOCD_AUTH_TOKEN` still supplies the token,
+  and `argocd app diff --local` renders on this machine with kustomize build options
+  the server's settings supply, which can enable exec plugins.
   Deny a flag like that, or narrow the allow so it can't appear.
 - **Check the sibling subcommands under the prefix.**
   `pre-commit *` includes `try-repo`, which runs hooks from any repository,
