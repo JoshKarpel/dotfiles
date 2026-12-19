@@ -29,11 +29,15 @@ What a plan can use:
 - A fenced code block is highlighted in the `github-dark` style when its info string names a
   language Pygments knows (` ```python `, ` ```toml `), at render time, so the page loads no
   highlighter; any other fence is shown plain in the same dark box.
-- A ```` ```mermaid ```` fence is drawn as a diagram at its natural size, where its text is as large
-  as the prose, rather than shrunk to the column: a diagram wider than the column scrolls
-  sideways (or drags, with a mouse), and the bar above it zooms, fits it to the column, or resets
-  it. The page loads a pinned mermaid build only when the plan has a diagram, and redraws
-  diagrams in the page's colors when the theme changes. Without scripts the source shows instead.
+- A ```` ```mermaid ```` fence and an `<svg>` that starts a line are each shown as a diagram at
+  its natural size, where text drawn at 16px is as large as the prose, rather than shrunk to the
+  column: a diagram wider than the column scrolls sideways (or drags, with a mouse), and the bar
+  above it zooms, fits it to the column, or resets it. An `<svg>`'s natural size is its `width`
+  and `height` in pixels, or else its `viewBox`, which it needs in order to zoom. The page loads a
+  pinned mermaid build only when the plan has a mermaid fence, and redraws those diagrams in the
+  page's colors when the theme changes; without scripts their source shows instead. An `<svg>`
+  inside a `<figure>` is left as the figure lays it out, unless the figure wraps it in
+  `<div class="diagram">`.
 - Raw HTML passes through: `<details>`/`<summary>` to fold away detail, `<kbd>`, `<sup>`/`<sub>`,
   `<svg>`, and `<figure>`. An `<svg>` or `<figure>` that starts a line is one raw block through
   its closing tag, with any blank lines inside it dropped (a blank line inside a `<pre>` or a JS
@@ -296,16 +300,18 @@ HIGHLIGHT_STYLESHEET = "\n".join(
 MERMAID = "https://cdnjs.cloudflare.com/ajax/libs/mermaid/12.4.1/mermaid.min.js"
 MERMAID_INTEGRITY = "sha512-emFFPYePijlf582lkUxroFFhHkTnsz9HvemlDA4i1TS2G+LX12HVNMoCOnEP2x/Quu8rtcXXKNOnFLWoyI2Uyw=="
 
-# Draws each `.diagram` from its source and adds the zoom bar. The page renders mermaid itself rather
-# than leaving `pre.mermaid` to the viewer, which shrinks every diagram to the column's width: here
-# a diagram is drawn at its viewBox size (text as large as the prose) and scrolls sideways when wider.
-# Sizing goes through the viewBox rather than mermaid's per-diagram-type `useMaxWidth`, so every
-# diagram type behaves the same. Renders run one at a time, and a newer pass (a theme change)
-# abandons an older one, since mermaid's render isn't safe to interleave.
+# Sizes each `.diagram`'s drawing and adds the zoom bar, drawing mermaid ones from their source first.
+# The page renders mermaid itself rather than leaving `pre.mermaid` to the viewer, which shrinks every
+# diagram to the column's width: here a drawing is shown at its natural size (text as large as the
+# prose) and scrolls sideways when wider. Mermaid sizing goes through the viewBox rather than its
+# per-diagram-type `useMaxWidth`, so every diagram type behaves the same. Renders run one at a time,
+# and a newer pass (a theme change) abandons an older one, since mermaid's render isn't safe to
+# interleave.
 DIAGRAM_SCRIPT = """
 (() => {
   const diagrams = [...document.querySelectorAll(".plan .diagram")];
-  if (!diagrams.length || typeof mermaid === "undefined") return;
+  if (!diagrams.length) return;
+  const drawn = diagrams.filter((diagram) => diagram.querySelector(".diagram-source"));
   const root = document.documentElement;
   const dark = matchMedia("(prefers-color-scheme: dark)");
   const token = (name) => getComputedStyle(root).getPropertyValue(name).trim();
@@ -415,28 +421,50 @@ DIAGRAM_SCRIPT = """
     view.addEventListener("pointercancel", end);
   }
 
-  function show(diagram, markup) {
-    diagram.querySelector(".diagram-error")?.remove();
+  // The view a drawing scrolls in, and the bar above it, made once per diagram. A raw <svg>
+  // arrives already in its view; a mermaid diagram gets one on its first draw.
+  function frame(diagram) {
     let view = diagram.querySelector(".diagram-view");
     if (!view) {
-      diagram.prepend(toolbar(diagram));
       view = document.createElement("div");
       view.className = "diagram-view";
-      draggable(view);
       diagram.append(view);
     }
-    view.hidden = false;
-    view.innerHTML = markup;
-    const svg = view.querySelector("svg");
+    if (!diagram.querySelector(".diagram-tools")) {
+      diagram.prepend(toolbar(diagram));
+      draggable(view);
+    }
+    return view;
+  }
+
+  // Takes over a drawing's size: its own width and height when given in pixels, else its viewBox.
+  // A drawing with no viewBox can't scale, so it keeps its own size and gets no bar.
+  function adopt(diagram, svg) {
     const box = svg.viewBox.baseVal;
-    svg.dataset.width = box.width;
-    svg.dataset.height = box.height;
+    if (!box || !box.width || !box.height) return false;
+    const pixels = (name) => {
+      const value = svg.getAttribute(name)?.trim();
+      return value && /^[0-9.]+(px)?$/.test(value) ? parseFloat(value) : null;
+    };
+    const width = pixels("width") ?? box.width;
+    svg.dataset.width = width;
+    svg.dataset.height = pixels("height") ?? (width * box.height) / box.width;
     svg.removeAttribute("width");
     svg.removeAttribute("height");
     svg.style.maxWidth = "none";
-    diagram.querySelector(".diagram-source").hidden = true;
+    frame(diagram);
     diagram.querySelector(".diagram-tools").hidden = false;
     apply(diagram);
+    return true;
+  }
+
+  function show(diagram, markup) {
+    diagram.querySelector(".diagram-error")?.remove();
+    const view = frame(diagram);
+    view.hidden = false;
+    view.innerHTML = markup;
+    diagram.querySelector(".diagram-source").hidden = true;
+    adopt(diagram, view.querySelector("svg"));
   }
 
   function fail(diagram, error) {
@@ -452,7 +480,7 @@ DIAGRAM_SCRIPT = """
   async function drawAll() {
     const pass = ++generation;
     configure();
-    for (const [index, diagram] of diagrams.entries()) {
+    for (const [index, diagram] of drawn.entries()) {
       const id = `plan-diagram-${index}-${pass}`;
       let drawn;
       try {
@@ -469,9 +497,23 @@ DIAGRAM_SCRIPT = """
     }
   }
 
+  addEventListener("resize", () => diagrams.forEach((diagram) => state.get(diagram).fit && apply(diagram)));
+  // A figure's own `<div class="diagram">` holds its <svg> directly, so the svg moves into a view.
+  for (const diagram of diagrams) {
+    if (diagram.querySelector(".diagram-source")) continue;
+    const svg = diagram.querySelector(":scope > svg, :scope > .diagram-view > svg");
+    if (!svg) continue;
+    if (svg.parentElement === diagram) {
+      const view = document.createElement("div");
+      view.className = "diagram-view";
+      svg.before(view);
+      view.append(svg);
+    }
+    adopt(diagram, svg);
+  }
+  if (!drawn.length || typeof mermaid === "undefined") return;
   dark.addEventListener("change", drawAll);
   new MutationObserver(drawAll).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
-  addEventListener("resize", () => diagrams.forEach((diagram) => state.get(diagram).fit && apply(diagram)));
   document.fonts.ready.then(drawAll);
 })();
 """
@@ -501,6 +543,7 @@ class Plan:
     tasks_total: int
     wide: bool
     has_diagrams: bool
+    has_mermaid: bool
     artifact: str | None
 
 
@@ -509,6 +552,9 @@ WIDE_TABLE_COLUMNS = 5
 
 # A figure opts into the wide page layout with a `wide` class, quoted either way.
 WIDE_FIGURE = re.compile(r"""<figure\b[^>]*\bclass=(["'])(?:(?!\1).)*?(?<![\w-])wide(?![\w-])""", re.IGNORECASE)
+
+# A figure opts its own `<svg>` into the diagram treatment by wrapping it in `<div class="diagram">`.
+DIAGRAM_CLASS = re.compile(r"""\bclass=(["'])(?:(?!\1).)*?(?<![\w-])diagram(?![\w-])""", re.IGNORECASE)
 
 # Elements that, starting a line, are one raw HTML block through their closing tag. CommonMark ends
 # such a block at the first blank line, which would split a drawing or a figure's script mid-way and
@@ -577,6 +623,15 @@ def fence_language(token: Token) -> str:
     return next(iter(token.info.split()), "")
 
 
+def is_svg_block(token: Token) -> bool:
+    """
+    Whether `token` is an `<svg>` drawn as a diagram: a raw block of its own at the top of the plan.
+
+    One inside a `<figure>` is part of the figure's block, which lays it out (and may script it).
+    """
+    return token.type == "html_block" and token.level == 0 and (start := RAW_BLOCK_START.match(token.content)) is not None and start.group(1).lower() == "svg"
+
+
 def code_block(code: str, language: str) -> str:
     """A fence's code as a `.highlight` block, highlighted when Pygments knows `language`."""
     try:
@@ -603,6 +658,13 @@ def markdown() -> MarkdownIt:
             return f'<div class="diagram"><pre class="diagram-source"><code>{escape(token.content)}</code></pre></div>\n'
         return code_block(token.content, language)
 
+    def html_block(renderer: RendererHTML, tokens: list[Token], index: int, options: OptionsDict, env: dict[str, object]) -> str:
+        token = tokens[index]
+        if is_svg_block(token):
+            # In its view already, so it scrolls at its natural size even without the script.
+            return f'<div class="diagram"><div class="diagram-view">{token.content}</div></div>\n'
+        return token.content
+
     def heading_close(renderer: RendererHTML, tokens: list[Token], index: int, options: OptionsDict, env: dict[str, object]) -> str:
         # A heading is always heading_open, inline, heading_close.
         anchor = tokens[index - 2].attrs.get("id")
@@ -610,6 +672,7 @@ def markdown() -> MarkdownIt:
         return permalink + renderer.renderToken(tokens, index, options, env)
 
     md.add_render_rule("fence", fence)
+    md.add_render_rule("html_block", html_block)
     md.add_render_rule("heading_close", heading_close)
     return md
 
@@ -659,6 +722,7 @@ def parse_plan(source: str) -> Plan:
     # A task item is a list item whose meta carries `checked`; ordinary list items carry no such key.
     tasks = [token.meta["checked"] for token in tokens if token.type == "list_item_open" and "checked" in token.meta]
     done, total = sum(tasks), len(tasks)
+    has_mermaid = any(token.type == "fence" and fence_language(token) == "mermaid" for token in tokens)
     return Plan(
         title=inline_text(title_inline),
         title_html=inline_html(md, title_inline),
@@ -669,7 +733,8 @@ def parse_plan(source: str) -> Plan:
         tasks_total=total,
         wide=widest_table(tokens) >= WIDE_TABLE_COLUMNS
         or any(token.type == "html_block" and WIDE_FIGURE.search(token.content) for token in tokens),
-        has_diagrams=any(token.type == "fence" and fence_language(token) == "mermaid" for token in tokens),
+        has_diagrams=has_mermaid or any(is_svg_block(token) or (token.type == "html_block" and DIAGRAM_CLASS.search(token.content)) for token in tokens),
+        has_mermaid=has_mermaid,
         artifact=artifact,
     )
 
@@ -765,14 +830,8 @@ def page(plan: Plan, mark: str) -> str:
                     article(cls="plan", children=plan.body),
                 ],
             ),
-            *(
-                [
-                    script(attrs={"src": MERMAID, "integrity": MERMAID_INTEGRITY, "crossorigin": "anonymous"}),
-                    script(children=Markup(DIAGRAM_SCRIPT)),
-                ]
-                if plan.has_diagrams
-                else []
-            ),
+            script(attrs={"src": MERMAID, "integrity": MERMAID_INTEGRITY, "crossorigin": "anonymous"}) if plan.has_mermaid else None,
+            script(children=Markup(DIAGRAM_SCRIPT)) if plan.has_diagrams else None,
         ]
     )
 
@@ -879,6 +938,35 @@ x = "<b>"
         ),
         ("a plan with a diagram loads the pinned mermaid build", f'src="{MERMAID}" integrity="{MERMAID_INTEGRITY}"' in html, True),
         ("a plan without one loads no script", "<script" in page(parse_plan("# X\n\n```python\nx = 1\n```\n"), "0123abcd"), False),
+        (
+            "an svg starting a line becomes a diagram already in its view",
+            '<div class="diagram"><div class="diagram-view"><svg viewBox="0 0 10 10">' in plan.body,
+            True,
+        ),
+        (
+            "a plan whose only diagram is an svg loads the diagram script but not mermaid",
+            ((svg_only := page(parse_plan('<svg viewBox="0 0 9 9">\n</svg>\n'), "0123abcd")).count("<script"), MERMAID in svg_only),
+            (1, False),
+        ),
+        (
+            "an svg inside a figure is left to the figure, and loads nothing",
+            (
+                'class="diagram"' in (figured := parse_plan('<figure class="net">\n<svg viewBox="0 0 9 9">\n</svg>\n</figure>\n')).body,
+                figured.has_diagrams,
+            ),
+            (False, False),
+        ),
+        (
+            "a figure opts its svg in with a diagram div",
+            parse_plan('<figure>\n<div class="diagram">\n<svg viewBox="0 0 9 9">\n</svg>\n</div>\n</figure>\n').has_diagrams,
+            True,
+        ),
+        ("a class merely containing diagram does not", parse_plan('<figure>\n<div class="diagram-key">\n</div>\n</figure>\n').has_diagrams, False),
+        (
+            "an svg mid-paragraph is not a diagram",
+            parse_plan('an icon <svg viewBox="0 0 1 1"></svg> here\n').has_diagrams,
+            False,
+        ),
         ("a known language is highlighted", '<pre class="highlight"><code class="language-python"><span class="n">x</span>' in plan.body, True),
         ("highlighted code stays escaped", "&lt;b&gt;" in plan.body, True),
         (
