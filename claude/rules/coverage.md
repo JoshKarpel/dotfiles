@@ -28,6 +28,9 @@ paths:
   [coverage-conditional-plugin](https://pypi.org/project/coverage-conditional-plugin/).**
   Each rule under `[tool.coverage.coverage_conditional_plugin.rules]` names
   a pragma and a condition over
-  the PEP 496 environment markers (`has-windows = "sys_platform == 'win32'"`),
-  and a line carrying that pragma is measured only where its condition holds.
+  the PEP 496 environment markers (`not-win32 = "sys_platform != 'win32'"`),
+  and a line carrying that pragma is excluded where its condition holds.
+  So the condition names where the line _can't_ run,
+  and the pragma name should read that way too:
+  a Windows-only branch carries `# pragma: not-win32`.
   List it in `[tool.coverage.run] plugins`.
