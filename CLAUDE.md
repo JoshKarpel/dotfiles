@@ -160,8 +160,8 @@ Rules are read at runtime, while the work is being done, and a session may load 
 A cross-reference describing which rule owns which topic is not. That's maintenance guidance for whoever edits the corpus, it goes stale the moment a rule is split or renamed, and it costs context in every session that loads it. Keep that kind of guidance here instead.
 
 Several rules govern prose, and they split by *axis* rather than by document type
-(how to make a case, how a document treats time, how failure gets framed, formatting
-by file type), so more than one usually applies at once. Each rule states its own
+(how to make a case, how to explain something, what a durable document holds and how
+it treats time, how failure gets framed, formatting by file type), so more than one usually applies at once. Each rule states its own
 axis in its opening lines; don't restate them here.
 
 Language rules split the same way, source conventions in one file and project
