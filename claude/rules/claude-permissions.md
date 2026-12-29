@@ -67,8 +67,11 @@ including when a prompt injection is steering.
 - **Check the flags that turn a reader into a runner or a writer.**
   `tar -t` runs commands through `--checkpoint-action=exec=`,
   and `aws … --endpoint-url` sends signed requests to any host.
-  `kubectl --server` (or `-s`) sends the kubeconfig's bearer token to any host,
+  `kubectl --server` (or `-s`, also bundled as `-As`) sends the kubeconfig's bearer token to any host,
+  and `--proxy-url` with `--insecure-skip-tls-verify` hands it to the proxy,
   `--kubeconfig` and `--kuberc` name a file whose exec plugin runs any command,
+  `--profile-output` overwrites any file,
+  `kubectl get -f` reads a Secret from the cluster without the command naming one,
   and `kubectl config view --flatten` prints the credentials plain `view` redacts.
   `argocd --server` keeps the current context's token for the new host,
   `--config` takes the host from a file while `ARGOCD_AUTH_TOKEN` still supplies the token,
