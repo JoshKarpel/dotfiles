@@ -826,9 +826,11 @@ It says, in short:
 - Anything that lands in a repo or on GitHub (commit messages, PR and issue
   text, code comments, docs, plans) is written for everyone who can read the
   repo, and context goes in only if all of them could already see it. A public
-  repo's readers are everyone; a private work repo's are the organization, so
-  naming another of its repos passes there. Readers widen, so an uncertain
-  audience is treated as the wider one.
+  repo on github.com is read by everyone; any other work repo, even a "public"
+  one on a private GitHub Enterprise host, is read by at most the
+  organization, so naming another of its repos passes there if those readers
+  can see it. Readers widen, so an uncertain audience is treated as the wider
+  one.
 - What belongs there is what those readers need: the change, the reason, the
   evidence. Context from the conversation they couldn't already see stays in
   the conversation.

@@ -49,7 +49,10 @@ esac
 STUB
   chmod +x "$stubs/gh"
 
-  REPO_JSON='{"url":"https://github.com/example/repo","defaultBranchRef":{"name":"main"}}'
+  repo_json() {
+    printf '{"url":"https://%s/example/repo","defaultBranchRef":{"name":"main"},"visibility":"%s"}' "$1" "$2"
+  }
+  REPO_JSON=$(repo_json github.com PUBLIC)
   PR_JSON_OPEN='{"number":7,"title":"Add widget","state":"OPEN","isDraft":false}'
   PR_JSON_LANDED='{"number":7,"title":"Add widget","state":"OPEN","isDraft":true,"body":"Mine.\\n<!-- land:start -->\\nDraft.\\n<!-- land:end -->"}'
   PR_JSON_MERGED='{"number":7,"title":"Add widget","state":"MERGED","isDraft":false}'
@@ -86,9 +89,27 @@ STUB
   [[ -z "$OUT" ]] || { printf 'FAIL not a GitHub-backed repo: expected no output :: %s\n' "$OUT"; fails=1; }
 
   call "$repo" GH_REPO_JSON="$REPO_JSON"
-  check_contains "GitHub-backed repo, no PR, no CI runs" "Current GitHub repository: https://github.com/example/repo (default branch: main)"
+  check_contains "GitHub-backed repo, no PR, no CI runs" "Current GitHub repository: https://github.com/example/repo (public, default branch: main)"
   check_not_contains "GitHub-backed repo, no PR, no CI runs" "open PR"
   check_not_contains "GitHub-backed repo, no PR, no CI runs" "Latest CI run"
+  check_contains "public on github.com" "published to the whole internet"
+
+  call "$repo" GH_REPO_JSON="$(repo_json github.example.com PUBLIC)"
+  check_contains "public on an enterprise host" "(public, default branch: main)"
+  check_contains "public on an enterprise host" "everyone with access to github.example.com"
+  check_not_contains "public on an enterprise host" "published to the whole internet"
+
+  # Behind a proxy, GH_HOST names the proxy and the API's URL names the real host.
+  call "$repo" GH_REPO_JSON="$REPO_JSON" GH_HOST=proxy.example.com
+  check_contains "public on github.com through a proxy" "published to the whole internet"
+
+  call "$repo" GH_REPO_JSON="$(repo_json github.com INTERNAL)"
+  check_contains "internal repo" "(internal, default branch: main)"
+  check_contains "internal repo" "everyone in the enterprise that owns it on github.com"
+
+  call "$repo" GH_REPO_JSON="$(repo_json github.com PRIVATE)"
+  check_contains "private repo" "(private, default branch: main)"
+  check_contains "private repo" "only the people granted access to it on github.com"
 
   check_not_contains "search works" "gh search"
 
@@ -129,13 +150,30 @@ command -v gh &>/dev/null || exit 0
 gh auth status &>/dev/null || exit 0
 
 # Bail silently if not in a GitHub-backed repo
-REPO_JSON=$(gh repo view --json url,defaultBranchRef 2>/dev/null) || exit 0
+REPO_JSON=$(gh repo view --json url,defaultBranchRef,visibility 2>/dev/null) || exit 0
 
 URL=$(echo "$REPO_JSON" | jq -r '.url')
 DEFAULT_BRANCH=$(echo "$REPO_JSON" | jq -r '.defaultBranchRef.name')
+VISIBILITY=$(echo "$REPO_JSON" | jq -r '.visibility | ascii_downcase')
+# The host comes from the API's own URL, not GH_HOST or the remote: behind a proxy (exe.dev's
+# GitHub integration) those name the proxy, while the URL still names the GitHub it fronts.
+HOST=$(echo "$REPO_JSON" | jq -r '.url | split("/")[2]')
+
+case "$HOST:$VISIBILITY" in
+  github.com:public)
+    READERS="everyone. It is public on github.com, so whatever is pushed or posted there is published to the whole internet." ;;
+  *:public)
+    READERS="everyone with access to $HOST, a private GitHub Enterprise host. \"Public\" there usually means the whole organization that runs it, not the internet." ;;
+  *:internal)
+    READERS="everyone in the enterprise that owns it on $HOST, and nobody outside it." ;;
+  *)
+    READERS="only the people granted access to it on $HOST." ;;
+esac
 
 cat <<EOF
-Current GitHub repository: $URL (default branch: $DEFAULT_BRANCH)
+Current GitHub repository: $URL ($VISIBILITY, default branch: $DEFAULT_BRANCH)
+
+Who can read this repository, its issues, and its PRs: $READERS
 
 When using gh commands (issues, PRs, workflows, etc.), they already default to this repository — omit --repo unless you are explicitly targeting a different one.
 EOF
