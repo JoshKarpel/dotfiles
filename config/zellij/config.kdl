@@ -71,9 +71,9 @@ keybinds {
     // status bar advertises.
     //
     // Two of these letters are defaults in their own right, Alt+n for NewPane
-    // and Alt+p for TogglePaneInGroup, and taking them gives those up. Both
-    // still have a route through pane mode, `Ctrl+p n` and `Ctrl+p` then the
-    // group keys.
+    // and Alt+p for TogglePaneInGroup, and taking them gives those up. NewPane
+    // still has a route through pane mode, `Ctrl+p n`; pane grouping is off
+    // altogether (see the Alt+Shift+p unbind below).
     shared_except "tab" "locked" {
         bind "Alt t" { SwitchToMode "Tab"; }
     }
@@ -114,6 +114,13 @@ keybinds {
     // client sees it.
     shared_except "locked" {
         bind "Alt V" { ToggleFocusNoUiFullscreen; }
+    }
+
+    // ToggleGroupMarking. Pane grouping (multiple select) is too easy to start
+    // by accident, so it has no trigger left: Alt+p is taken above, and
+    // Alt+click in mousebinds below.
+    shared_except "locked" {
+        unbind "Alt P"
     }
 
     // Tab picker; bin/pick-tab says which keys do what. Alt rather
@@ -173,5 +180,14 @@ keybinds {
             }
             SwitchToMode "normal"
         }
+    }
+}
+
+mousebinds {
+    // Alt+click adds a pane to the group by default, and Alt is often still
+    // down from an Alt chord. Click makes it act like a plain click, where an
+    // unbind would send it to the program in the pane.
+    shared {
+        bind "Alt Left" { Click; }
     }
 }
