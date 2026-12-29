@@ -10,10 +10,13 @@ so no scanner can catch it.
 
 The test for a piece of context is whether everyone
 who can read the repo could already see it.
-A public repo's readers are everyone, so anything private fails.
-A private work repo's readers are the organization,
-so naming another of its repos or internal tools passes there,
+A public repo on github.com is read by everyone, so anything private fails.
+Any other work repo's readers are at most the organization,
+and that includes a "public" repo on a private GitHub Enterprise host.
+Naming another of the organization's repos or internal tools passes there
+if those readers can see it,
 while a personal project or another employer's work does not.
+Elsewhere in this rule, "public" means public on github.com.
 
 Readers widen: a repo is opened up, a fork is shared, a PR is linked
 from elsewhere, and nobody rereads old commit messages before it happens.
