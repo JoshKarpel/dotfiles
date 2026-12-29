@@ -28,6 +28,20 @@ paths:
 - Don't add blank lines between short list items; do add blank lines between
   items that are themselves multi-line or contain sub-blocks.
 
+## Alerts
+
+Where the renderer supports
+[alerts](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#alerts)
+(`> [!NOTE]`), put what a skimming reader has to see in one,
+beside the step or setting it's about.
+
+- Use `CAUTION` for what loses data or work, or gives someone else access;
+  `NOTE` for a surprise that costs nothing lasting;
+  and `TIP` for a better way to do what the text just said.
+- Say it only in the alert, in two or three sentences:
+  what happens, when, and what to do about it.
+- Keep to one per section. A page full of alerts has nothing that stands out.
+
 ## Inline Formatting
 
 - Use `**bold**` to mark the **first** use of a term you're defining, once, and
@@ -37,8 +51,8 @@ paths:
   `_not_`, `_at runtime_`. Stressing a whole phrase stresses nothing.
 - Use backticks for all code, filenames, CLI flags, and identifiers,
   even short ones like `True` or `-v`.
-- **No em dashes.** Prefer a colon when introducing or appending a clause;
-  otherwise use a comma, parentheses, a spaced hyphen (` - `), or a new
-  sentence.
+- **Don't set off a clause with a dash**, em or spaced hyphen, single or paired.
+  Prefer a colon when introducing or appending a clause;
+  otherwise use a comma, parentheses, or a new sentence.
 - **Prefer inline links** placed on a natural word or phrase rather than appended
   at the end of a line. Write `[uv](https://...)` not `uv — [docs](https://...)`.

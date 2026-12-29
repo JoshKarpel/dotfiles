@@ -20,12 +20,40 @@ Write section and issue titles in the imperative ("Add X", "Fix Y"),
 not as status reports.
 
 Explicitly historical or discussion-oriented docs are the opposite case:
-a changelog, an ADR, a design retrospective,
+a changelog, a design retrospective,
 or a migration note exists to record what changed, when, and why,
 so narrating history there is the point.
 Judge by the document's job, not a blanket ban on the past tense.
 When narrating that history,
 frame it around systems rather than people (see the blameless rule).
+
+A decision record (an ADR) isn't one of them.
+It states the decision in force, why it was made,
+and the options it was chosen over, with what each would have cost.
+When the decision changes, rewrite the record as if it had always said so,
+and keep the replaced choice among the rejected options, with why it went.
+A record kept as "superseded" still turns up in a search and reads as true;
+git holds the old text.
+
+## Give Each Document One Question
+
+A document answers one question, and a fact goes in the document
+whose question it answers:
+how it works now, why it's that way, what's planned, or what was measured.
+Mixing them leaves a reader unable to tell what's built from what's intended,
+and the parts go stale at different rates.
+
+- **A reference page stands on its own.**
+  Readers arrive at any page for one answer, and leave.
+  Link another page where the text mentions its subject,
+  but don't refer to what the reader did there,
+  and don't close with where to go next.
+- **Describe unbuilt features in one place.**
+  Another page links there only when the plan would change
+  what its reader decides.
+- **Describe a setting in a fixed order:**
+  what it is, what it takes, what happens if it's omitted,
+  then anything surprising.
 
 ## Updating Existing Text
 
