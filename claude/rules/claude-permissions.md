@@ -78,6 +78,9 @@ including when a prompt injection is steering.
   and `argocd app diff --local` renders on this machine with kustomize build options
   the server's settings supply, which can enable exec plugins.
   Deny a flag like that, or narrow the allow so it can't appear.
+  Ask instead where the pattern also matches legitimate commands:
+  `Bash(kubectl * -s*)` matches `kubectl exec pod -- curl -s …` too,
+  and a deny there can't be approved.
 - **Check the sibling subcommands under the prefix.**
   `pre-commit *` includes `try-repo`, which runs hooks from any repository,
   and `autoupdate`, which takes the newest tags with no cooldown.
