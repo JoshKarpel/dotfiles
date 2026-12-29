@@ -61,10 +61,26 @@ including when a prompt injection is steering.
   and `lambda list-functions` returns each function's environment variables.
   Expand a prefix against the tool's own list of operations
   (botocore's service models for the AWS CLI) before allowing it.
+  The `claude-redact-secrets` hook doesn't make such a read safe to allow:
+  a command that exits non-zero (`…; false`) skips it,
+  and one that extracts a bare value (`-o jsonpath=`) gives it no field to recognize.
 - **Check the flags that turn a reader into a runner or a writer.**
   `tar -t` runs commands through `--checkpoint-action=exec=`,
   and `aws … --endpoint-url` sends signed requests to any host.
+  `kubectl --server` (or `-s`, also bundled as `-As`) sends the kubeconfig's bearer token to any host,
+  and `--proxy-url` with `--insecure-skip-tls-verify` hands it to the proxy,
+  `--kubeconfig` and `--kuberc` name a file whose exec plugin runs any command,
+  `--profile-output` overwrites any file,
+  `kubectl get -f` reads a Secret from the cluster without the command naming one,
+  and `kubectl config view --flatten` prints the credentials plain `view` redacts.
+  `argocd --server` keeps the current context's token for the new host,
+  `--config` takes the host from a file while `ARGOCD_AUTH_TOKEN` still supplies the token,
+  and `argocd app diff --local` renders on this machine with kustomize build options
+  the server's settings supply, which can enable exec plugins.
   Deny a flag like that, or narrow the allow so it can't appear.
+  Ask instead where the pattern also matches legitimate commands:
+  `Bash(kubectl * -s*)` matches `kubectl exec pod -- curl -s …` too,
+  and a deny there can't be approved.
 - **Check the sibling subcommands under the prefix.**
   `pre-commit *` includes `try-repo`, which runs hooks from any repository,
   and `autoupdate`, which takes the newest tags with no cooldown.
