@@ -43,6 +43,18 @@ function do_config() {
     ln -nsf "$dir" "$target"
   done
 
+  # Cargo reads its user config from CARGO_HOME, not ~/.config, so it is linked
+  # on its own rather than through config/.
+  cargo_config="${CARGO_HOME:-$HOME/.cargo}/config.toml"
+  mkdir -p "$(dirname "$cargo_config")"
+  if exists_and_not_symlink "$cargo_config"; then
+    mkdir -p $BACKUPS
+    echo "mv $cargo_config -> $BACKUPS/cargo-config.toml"
+    mv "$cargo_config" "$BACKUPS/cargo-config.toml"
+  fi
+  echo "link $cargo_config -> $BASEDIR/cargo/config.toml"
+  ln -sf "$BASEDIR/cargo/config.toml" "$cargo_config"
+
   "$BASEDIR/bin/link-claude"
 }
 
@@ -132,6 +144,52 @@ EOF
   sudo sysctl --load=/etc/sysctl.d/99-perf-event.conf
 }
 
+# Gives Docker's build cache a fixed budget. BuildKit garbage-collects it after
+# each build, and bin/tidy leaves it to that rather than emptying it. Its
+# defaults are fractions of the disk sized for a box that only builds images,
+# letting the cache take most of it, where here it shares the disk with cargo
+# target directories that nothing bounds.
+#
+# All three sizes or none: moby fills in its percentage defaults only when every
+# one is unset, so setting just the cap zeroes the other two. The reserve is
+# what GC never goes below, and it also sizes the cache-mount allowance (about
+# 14% of it) that keeps a Dockerfile's cargo target mount warm. Min free
+# is the disk headroom that starts collection before the cap is reached.
+#
+# The builder config is not one dockerd reloads, so a change restarts it,
+# stopping running containers; those with a restart policy come back.
+function do_docker_build_cache() {
+  local config=/etc/docker/daemon.json
+
+  exists docker && [[ -d /etc/docker ]] || return 0
+
+  log "Budgeting docker build cache..."
+
+  local want
+  want=$(python3 - "$config" << 'EOF'
+import json, pathlib, sys
+
+path = pathlib.Path(sys.argv[1])
+config = json.loads(path.read_text()) if path.exists() else {}
+config.setdefault("builder", {})["gc"] = {
+    "enabled": True,
+    "defaultReservedSpace": "8GB",
+    "defaultMaxUsedSpace": "16GB",
+    "defaultMinFreeSpace": "10GB",
+}
+print(json.dumps(config, indent=2))
+EOF
+  ) || return 1
+
+  if [[ -f $config ]] && [[ $(< "$config") == "$want" ]]; then
+    echo "$config already budgets the build cache"
+    return 0
+  fi
+
+  printf '%s\n' "$want" | sudo tee "$config" > /dev/null
+  sudo systemctl restart docker
+}
+
 function do_brew() {
   if ! [[ $(uname) == "Darwin" ]]; then
     return 0
@@ -150,7 +208,11 @@ function do_brew() {
   brew install --display-times findutils  # BSD xargs doesn't have -a
   path_prefix "$(brew --prefix)/opt/findutils/libexec/gnubin"
 
-  xargs -r -a "$BASEDIR/targets/brew.txt" -- brew install --display-times
+  # Install only what is missing and leave upgrades to `brew upgrade` below. A
+  # cask named on the command line counts as outdated even when it updates
+  # itself, so letting `brew install` upgrade would replace iTerm2 (and try to
+  # quit it from inside itself) despite HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS.
+  HOMEBREW_NO_INSTALL_UPGRADE=1 xargs -r -a "$BASEDIR/targets/brew.txt" -- brew install --display-times
 
   # A cask upgrade moves the old app out of /Applications before installing the
   # new one, and rolls back only on StandardError, which Ruby's Interrupt is not.
@@ -190,6 +252,16 @@ function do_mise() {
 
   "$HOME/.local/bin/mise" install
   "$HOME/.local/bin/mise" upgrade
+
+  # mise resolves `rust = "stable"` to a release and installs that toolchain
+  # under its version number, while rustup's default is a separate toolchain
+  # named `stable` that only `rustup update` advances: two copies of one
+  # compiler, and the second drifts. Pointing the default at mise's resolution
+  # leaves `stable` named by nothing, so bin/tidy removes it. From $HOME, so a
+  # project pin in the working directory doesn't decide the default.
+  if exists rustup; then
+    rustup default "$("$HOME/.local/bin/mise" -C "$HOME" current rust)"
+  fi
 }
 
 # Schedules bin/sync-branches hourly: a systemd timer on exe.dev, where the
@@ -306,7 +378,7 @@ function use_user_bus() {
   fi
 }
 
-# Schedules bin/tidy weekly. Gated on exe.dev rather than on a dev box, since a
+# Schedules bin/tidy daily. Gated on exe.dev rather than on a dev box, since a
 # bot box fills its disk just the same, and nowhere else: a laptop's owner runs
 # it through `update`.
 function do_tidy() {
@@ -338,14 +410,14 @@ Nice=19
 IOSchedulingClass=idle
 EOF
 
-  # Persistent catches up a week the box was off for. No run now: install.sh is
+  # Persistent catches up a day the box was off for. No run now: install.sh is
   # usually reached through `update`, which runs tidy itself right after.
   cat > "$units/tidy.timer" << EOF
 [Unit]
-Description=Reclaim disk weekly
+Description=Reclaim disk daily
 
 [Timer]
-OnCalendar=weekly
+OnCalendar=daily
 Persistent=true
 RandomizedDelaySec=1h
 
@@ -389,28 +461,19 @@ EOF
   systemctl --user daemon-reload
 }
 
-# Ages out Claude Code's per-user scratch under /tmp. The exe.dev image keeps
-# /tmp across reboots and cleans it only of entries 30 days old by every
-# timestamp, so anything that lists a directory (a `du`, a file watcher) resets
-# its clock and the scratchpads pile up for as long as the VM stays up. This is
-# only a rule for the daily systemd-tmpfiles-clean.service the system already
-# runs, so there is no unit or timer to install.
-function do_scratchpad_cleanup() {
-  "$BASEDIR/bin/is-exe-dev" || return 0
+# Removes the systemd-tmpfiles rule earlier installs wrote to age out Claude
+# Code's scratch under /tmp. tidy does that job, by session. The rule aged each
+# file by its ctime as well as its mtime, and the scratchpads are mostly files
+# hardlinked from the uv cache, whose ctime moves whenever a link to the inode
+# is added or removed anywhere, so it never fired. Aging by mtime alone would
+# fire on a venv a live session built an hour ago, since its files carry the
+# cache copy's mtime.
+function do_retire_scratchpad_rule() {
+  local rule=/etc/tmpfiles.d/claude-scratchpads.conf
+  [[ -e $rule ]] || return 0
 
-  log "Aging out Claude scratchpads..."
-
-  # Written rather than symlinked out of this repo: root reads it, and a rule
-  # that anything able to write the clone could change is a rule that can
-  # delete any path on the machine. The glob is `claude-<uid>`, not `claude-*`,
-  # which also matches files other tools keep in /tmp. `e` cleans inside each
-  # match without creating or re-owning it. `cmM:` ages by modification and
-  # status change alone, leaving out the access times a read or a listing
-  # refreshes, so a file goes a week after it was last written whoever has
-  # looked at it since.
-  sudo tee /etc/tmpfiles.d/claude-scratchpads.conf > /dev/null << 'EOF'
-e /tmp/claude-[0-9]* - - - cmM:7d
-EOF
+  log "Removing the Claude scratchpad tmpfiles rule..."
+  sudo rm -f "$rule"
 }
 
 # Schedules bin/cloister-codex, which does the work of serving this machine's
@@ -642,8 +705,8 @@ function restart_stale_zellij_session() {
 # a session that does not exist yet creates it. The web server's copy then takes
 # the socket path, stranding the one the unit started, and it is missing what
 # only a CLI client gives a server: the `env` block in config/zellij/config.kdl,
-# which `zellij web` does not apply. Hence TERM again below, for the sessions the
-# web server creates on purpose.
+# which `zellij web` does not apply. Hence TERM and FORCE_HYPERLINK again below,
+# for the sessions the web server creates on purpose.
 function do_zellij_web() {
   local units=~/.config/systemd/user
 
@@ -666,6 +729,7 @@ After=zellij-session.service
 
 [Service]
 Environment=TERM=xterm-256color
+Environment=FORCE_HYPERLINK=1
 ExecStart=/bin/bash -lc 'exec zellij web'
 Restart=always
 RestartSec=5
@@ -713,7 +777,7 @@ function do_vscode_web() {
 Description=Serve VS Code in the browser over the exe.dev HTTPS proxy
 
 [Service]
-ExecStart=%h/.local/share/mise/shims/code serve-web --host 127.0.0.1 --port 3001 --without-connection-token --accept-server-license-terms
+ExecStart=%h/.local/share/mise/shims/code serve-web --host 127.0.0.1 --port 3001 --without-connection-token --accept-server-license-terms --disable-telemetry
 Environment=PATH=%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=always
 RestartSec=5
@@ -730,6 +794,54 @@ EOF
   systemctl --user restart vscode-web.service
 }
 
+# Serves `manage-worktrees serve` at `https://<vm>.exe.xyz:3002/`: a page that
+# opens a worktree in a new tab of the work session with Claude running in it,
+# so new work can start from a phone and continue there over Remote Control,
+# and that clones a repository to open one in.
+#
+# It starts agents with a shell, so it rests on the same gate as VS Code: the
+# private exe.dev proxy. Never `share set-public` this port.
+#
+# The login shell is for ZELLIJ_SOCKET_DIR and the PATH the tab's command needs,
+# as for the zellij units; ZELLIJ_SESSION_NAME is the work session's name, which
+# do_zellij_session also takes from %l. `--no-cache` because a `uv run` holds a
+# shared lock on the uv cache for as long as it lives, which would block every
+# `uv cache prune` on the box; the cost is resolving the script's dependencies
+# afresh on each start.
+function do_worktrees_web() {
+  local units=~/.config/systemd/user
+
+  "$BASEDIR/bin/is-dev-box" || return 0
+
+  use_user_bus
+
+  log "Serving the worktree form over HTTPS..."
+
+  mkdir -p "$units"
+
+  cat > "$units/worktrees-web.service" << EOF
+[Unit]
+Description=Serve a form that opens worktrees in the work session over the exe.dev HTTPS proxy
+After=zellij-session.service
+
+[Service]
+Environment=ZELLIJ_SESSION_NAME=%l
+ExecStart=/bin/bash -lc 'exec uv run --no-cache --quiet --script $BASEDIR/bin/manage-worktrees serve --port 3002'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+
+  systemctl --user daemon-reload
+  systemctl --user enable worktrees-web.service
+
+  # Unconditionally, for the same reason as the others. A tab it opened lives in
+  # the zellij server rather than in this process, so a restart loses nothing.
+  systemctl --user restart worktrees-web.service
+}
+
 do_config
 
 . "$HOME/.commonrc-pre"
@@ -738,14 +850,16 @@ do_ssh_key
 do_apt
 do_locale
 do_perf_sysctl
+do_docker_build_cache
 do_brew
 do_mise
 do_sync_branches
 do_tidy
 do_claude_work_slice
-do_scratchpad_cleanup
+do_retire_scratchpad_rule
 do_cloister
 do_atlas
 do_zellij_session
 do_zellij_web
 do_vscode_web
+do_worktrees_web

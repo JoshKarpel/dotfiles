@@ -52,6 +52,15 @@ node = "lts"
 # runs `uv tool install` wherever uv is on the box, which is everywhere this
 # config is.
 "pipx:exe-dev-atlas" = "latest"
+# Global so that a git hook pre-commit installed always finds a `pre-commit` on
+# PATH, which it falls back to when the interpreter it pinned at install time is
+# gone. Without a global version, mise's shim for it (there whenever any
+# project's mise.toml names pre-commit) fails in every directory that doesn't.
+# `pipx:` rather than the registry's default, aqua's zipapp, because the zipapp
+# runs on whatever `python3` is first on PATH, which on macOS is the system 3.9
+# that pre-commit's bundled virtualenv no longer supports; `uv tool install`
+# gives it a Python of its own.
+"pipx:pre-commit" = "latest"
 ripgrep = "latest"
 rust = "stable"
 sd = "latest"
@@ -61,3 +70,4 @@ uv = { version = "latest", minimum_release_age = "1d" }
 vscode-cli = "latest"
 yq = "latest"
 zellij = "latest"
+gitleaks = "latest"

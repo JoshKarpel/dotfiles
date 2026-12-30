@@ -1,22 +1,24 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["typer"]
+# dependencies = ["typer==0.27.3"]
+#
+# [tool.uv]
+# exclude-newer = "7 days"
 # ///
 """Reach exe.dev and its VMs over checked host keys, with dev boxes built from this repo."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
 import sys
 import time
-import urllib.request
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 from pathlib import Path
@@ -93,17 +95,10 @@ LOG = "bootstrap.log"
 MARKER = "BOOTSTRAP EXIT "
 
 # Every repo on a box lives under ~/projects, and dotfiles is no exception:
-# CDPATH already reaches there, one place for checkouts beats a special case at
-# the top of $HOME, and it puts the bootstrap's own clone where `clone-repos`
-# will find it rather than duplicate it. The bootstrap writes $HOME rather than
-# an expanded path, since it runs as the VM's user, not as whoever ran this.
+# CDPATH already reaches there, and one place for checkouts beats a special
+# case at the top of $HOME. The bootstrap writes $HOME rather than an expanded
+# path, since it runs as the VM's user, not as whoever ran this.
 PROJECTS_DIR = "projects"
-PROJECTS = Path.home() / PROJECTS_DIR
-
-# Served only inside a VM, which is also the only place these clones belong.
-REFLECTION_INTEGRATIONS = "https://reflection.int.exe.xyz/integrations"
-
-CLONE_URL = re.compile(r"https://github\.int\.exe\.xyz/[\w.-]+/([\w.-]+?)\.git")
 
 # The desktop launcher on the machine VS Code is installed on, and inside a
 # VS Code terminal the shim it puts on PATH, which forwards to the window that
@@ -114,7 +109,8 @@ CODE = "code"
 # can be told apart from anything else the login shell puts on the stream.
 PWD_MARKER = "exe-dev-pwd:"
 
-# Runs once at first boot, unattended and without a TTY. exe.dev caps setup
+# Runs once, unattended and without a TTY: at first boot as `new`'s setup script,
+# or detached over SSH when an existing VM is adopted. exe.dev caps setup
 # scripts at 10KiB, so this stays a bootstrap: clone the repo, hand off to
 # install.sh, which is what generates this box's own SSH key.
 BOOTSTRAP = f"""#!/usr/bin/env bash
@@ -131,10 +127,6 @@ dotfiles="$HOME/{PROJECTS_DIR}/dotfiles"
 
 git clone https://github.int.exe.xyz/JoshKarpel/dotfiles.git "$dotfiles"
 "$dotfiles/install.sh"
-
-# install.sh installs uv through mise, and nothing has activated mise in this
-# shell, so uv reaches exe-dev's shebang only by way of mise's own exec.
-"$HOME/.local/bin/mise" exec -- "$dotfiles/bin/exe-dev" clone-repos
 """
 
 # Appended to that for a bot-box, which has to track this repository on its own:
@@ -671,32 +663,6 @@ def list_key_labels() -> list[str]:
     return [key["name"] for key in json.loads(out.stdout)["ssh_keys"]]
 
 
-def clone_targets(integrations: list[dict]) -> list[tuple[str, str]]:
-    """(clone URL, directory name) for every repo the VM can reach on GitHub.
-
-    Reflection describes a GitHub integration only by the clone command it
-    would print, so the URL comes out of that help text rather than a field of
-    its own, and every match counts because one integration may cover several
-    repos. Two integrations naming the same repo is ordinary rather than an
-    error, hence the dedupe.
-    """
-    targets = [
-        (match.group(0), match.group(1))
-        for integration in integrations
-        if integration["type"] == "github"
-        for match in CLONE_URL.finditer(integration["help"])
-    ]
-    return list(dict.fromkeys(targets))
-
-
-def origin_url(repo: Path) -> str | None:
-    """Where REPO's origin points, or None when it isn't a git repo at all."""
-    out = subprocess.run(
-        ["git", "-C", str(repo), "remote", "get-url", "origin"], capture_output=True, text=True
-    )
-    return out.stdout.strip() if out.returncode == 0 else None
-
-
 def marker_status(line: str) -> int | None:
     """The exit status the bootstrap reported, or None if this isn't the marker."""
     if not line.startswith(MARKER):
@@ -873,6 +839,48 @@ def url(
     typer.echo(f"https://{vm_host(vm)}:{port}/")
 
 
+def detached_bootstrap_command(bootstrap: str) -> str:
+    """A shell command that starts BOOTSTRAP on a box and returns at once.
+
+    Sent direct to `<vm>.exe.xyz` rather than through the lobby, which strips
+    quotes before the VM's shell sees them: `bash -c "$(...)"` arrives as
+    `bash -c $(...)` and word-splits. The script crosses as base64 so nothing in
+    it is shell syntax on the way. `setsid -f` detaches it from the session, so
+    the run survives the connection closing, the way first boot runs it with
+    nobody attached.
+    """
+    encoded = base64.b64encode(bootstrap.encode()).decode()
+    return f'setsid -f bash -c "$(echo {encoded} | base64 -d)" </dev/null >/dev/null 2>&1'
+
+
+def tags_of(name: str) -> list[str] | None:
+    """The tags VM NAME carries, or None when the account holds no such VM."""
+    out = run_without_stdin(lobby_command("ls", "--json"), capture_output=True, text=True, check=True)
+    for vm in json.loads(out.stdout)["vms"]:
+        if vm["vm_name"] == name:
+            return list(vm["tags"])
+    return None
+
+
+def finish(name: str, tag: str) -> None:
+    """Follow NAME's bootstrap to its status, then register the box's own key.
+
+    The half of standing a box up that doesn't care how the bootstrap started,
+    whether as `new`'s setup script at first boot or started by `adopt` on a box
+    that already existed.
+    """
+    pin_published(vm_host(name))
+
+    status = follow_bootstrap(name)
+    if status != 0:
+        typer.echo(f"\nbootstrap failed with status {status}", err=True)
+        raise typer.Exit(status)
+
+    register_key(name, tag)
+
+    typer.echo(f"\n{name} is ready: ssh {vm_host(name)}")
+
+
 def build(name: str, tag: str, bootstrap: str, cpu: int, memory: str, disk: str) -> None:
     """Create a VM carrying TAG, run BOOTSTRAP on it, and register its key.
 
@@ -888,16 +896,45 @@ def build(name: str, tag: str, bootstrap: str, cpu: int, memory: str, disk: str)
 
     typer.echo(f"\nwaiting for {name} to answer...")
     wait_for_vm(name)
+
+    finish(name, tag)
+
+
+def adopt(name: str, tag: str, other_tag: str, bootstrap: str) -> None:
+    """Tag an existing VM with TAG, run BOOTSTRAP on it, and register its key.
+
+    For a box created some other way, such as one made only to hold its name.
+    A box already carrying OTHER_TAG is refused rather than given both, since
+    the tag decides which GitHub identity its writes take and a box with both
+    would take either.
+
+    A box that already has a bootstrap log is refused too: its old exit marker
+    would be the first line the follower reads, and report a run that isn't
+    this one.
+    """
+    pin_published(LOBBY)
+
+    tags = tags_of(name)
+    if tags is None:
+        typer.echo(f"no VM named {name}", err=True)
+        raise typer.Exit(1)
+    if other_tag in tags:
+        typer.echo(f"{name} is tagged {other_tag}; untag it first: {lobby_hint('tag', '-d', name, other_tag)}", err=True)
+        raise typer.Exit(1)
+    if tag not in tags:
+        run_without_stdin(lobby_command("tag", name, tag), check=True)
+        typer.echo(f"tagged {name} {tag}")
+
+    wait_for_vm(name)
+
+    if run_without_stdin(control_plane_command(name, "test", "!", "-e", LOG)).returncode != 0:
+        typer.echo(f"{name} already has a {LOG}; it has been bootstrapped before", err=True)
+        raise typer.Exit(1)
+
     pin_published(vm_host(name))
+    run_without_stdin(vm_command(name, detached_bootstrap_command(bootstrap)), check=True)
 
-    status = follow_bootstrap(name)
-    if status != 0:
-        typer.echo(f"\nbootstrap failed with status {status}", err=True)
-        raise typer.Exit(status)
-
-    register_key(name, tag)
-
-    typer.echo(f"\n{name} is ready: ssh {vm_host(name)}")
+    finish(name, tag)
 
 
 @app.command()
@@ -924,8 +961,8 @@ def create_botbox(
 ) -> None:
     """Create a bot-box: a devbox whose GitHub writes come from the exe.dev app.
 
-    The same bootstrap a devbox gets, so the same tools, the same dotfiles, and
-    the same clone of every repo the tag reaches. What differs is the tag, and
+    The same bootstrap a devbox gets, so the same tools and the same dotfiles.
+    What differs is the tag, and
     with it the integrations: a `bot-box` integration carries no `--act-as-user`,
     so a commit or a pull request an unattended run leaves behind is the app's
     rather than mine. It also tracks this repository on a daily timer, which a
@@ -944,29 +981,27 @@ def create_botbox(
 
 
 @app.command()
-def clone_repos() -> None:
-    """Clone every repo this VM reaches through a GitHub integration.
+def adopt_devbox(
+    name: Annotated[str, typer.Argument(help="Existing VM to make a devbox.", autocompletion=complete_vm)],
+) -> None:
+    """Make an existing VM a devbox: tag it, install the dotfiles, follow the bootstrap.
 
-    Runs on the VM, where reflection resolves. Cloning is skipped for anything
-    already checked out, so this is both the last step of the bootstrap and the
-    way an older box picks up repos granted access after it was built.
+    `create-devbox` for a VM that already exists, such as one created only to
+    reserve its name. Its resources stay whatever it was created with.
     """
-    with urllib.request.urlopen(REFLECTION_INTEGRATIONS) as response:
-        integrations = json.load(response)["integrations"]
+    adopt(name, DEV_BOX_TAG, BOT_BOX_TAG, BOOTSTRAP)
 
-    for url, name in clone_targets(integrations):
-        destination = PROJECTS / name
-        if not destination.exists():
-            subprocess.run(["git", "clone", url, str(destination)], check=True)
-            continue
 
-        # Repos are keyed on bare name, so two owners' repos can collide here.
-        # Saying so beats silently counting the collision as already cloned.
-        origin = origin_url(destination)
-        if origin == url:
-            typer.echo(f"{destination} is already cloned")
-        else:
-            typer.echo(f"leaving {url} uncloned: {destination} is {origin or 'not a git repo'}")
+@app.command()
+def adopt_botbox(
+    name: Annotated[str, typer.Argument(help="Existing VM to make a bot-box.", autocompletion=complete_vm)],
+) -> None:
+    """Make an existing VM a bot-box: tag it, install the dotfiles, follow the bootstrap.
+
+    `create-botbox` for a VM that already exists, and run from an unscoped
+    credential for the same reason.
+    """
+    adopt(name, BOT_BOX_TAG, DEV_BOX_TAG, BOT_BOX_BOOTSTRAP)
 
 
 @app.command()

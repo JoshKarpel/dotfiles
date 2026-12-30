@@ -1,7 +1,19 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.15"
-# dependencies = ["counterweight>=0.1.1", "typer"]
+# dependencies = [
+#   "counterweight==0.2.0",
+#   "typer==0.27.3",
+#   "without-asgi==0.0.10",
+#   "without-async==0.0.10",
+#   "without-html==0.0.10",
+#   "without-http==0.0.10",
+#   "without-web==0.0.10",
+# ]
+#
+# [tool.uv]
+# exclude-newer = "7 days"
+# exclude-newer-package = { counterweight = false, evp = false, waxy = false, without-asgi = false, without-async = false, without-cli = false, without-html = false, without-http = false, without-logging = false, without-streams = false, without-web = false }
 # ///
 """One git worktree per zellij tab, each tab running its own agent.
 
@@ -14,23 +26,44 @@ Run with no command to pick a clone and a branch instead of typing them.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
+import pty
+import re
 import shlex
+import signal
+import socket
+import struct
 import subprocess
 import sys
+import termios
+import threading
+import time
+from collections.abc import AsyncIterator
+from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Iterable
+from collections.abc import Iterator
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import timedelta
+from http import HTTPStatus
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Annotated, Any, assert_never
+from urllib.parse import parse_qs
+from urllib.parse import quote
+from urllib.parse import unquote
 
 import typer
 from counterweight import app as counterweight_app
 from counterweight.components import component
 from counterweight.controls import Quit
+from counterweight.controls import ScrollIntoView
 from counterweight.elements import Div
 from counterweight.elements import Text
 from counterweight.events import InputEvent
@@ -38,11 +71,66 @@ from counterweight.events import InputResponse
 from counterweight.events import KeyPressed
 from counterweight.events import Pasted
 from counterweight.events import Receiver
-from counterweight.hooks import use_controls
-from counterweight.hooks import use_effect
+from counterweight.events import response_controls
+from counterweight.focus import ElementHandle
+from counterweight.headless import Highlight
+from counterweight.headless import TextInput
+from counterweight.headless import substring_matches
+from counterweight.headless import use_text_input
+from counterweight.hooks import get_state
 from counterweight.hooks import use_state
 from counterweight.keys import Key
 from counterweight.styles.utilities import *
+from markupsafe import Markup
+from without_asgi import ASGIApp
+from without_asgi import HttpScope
+from without_asgi import Response
+from without_asgi import html_content
+from without_asgi import make_asgi_app
+from without_async import sleep_forever
+from without_html import DOCTYPE
+from without_html import Element
+from without_html import Node
+from without_html import a
+from without_html import body
+from without_html import button
+from without_html import datalist
+from without_html import details
+from without_html import div
+from without_html import form
+from without_html import h1
+from without_html import h2
+from without_html import head
+from without_html import html
+from without_html import input_
+from without_html import label
+from without_html import li
+from without_html import main
+from without_html import meta
+from without_html import optgroup
+from without_html import option
+from without_html import p
+from without_html import render
+from without_html import script
+from without_html import select
+from without_html import small
+from without_html import style
+from without_html import summary
+from without_html import title
+from without_html import ul
+from without_http import serving
+from without_web import ExtractionError
+from without_web import Router
+from without_web import body as body_extractor
+from without_web import catching
+from without_web import get
+from without_web import handle
+from without_web import header_param
+from without_web import http_scope
+from without_web import once
+from without_web import optional
+from without_web import post
+from without_web import query_param
 
 app = typer.Typer(help=__doc__)
 
@@ -112,54 +200,200 @@ def fail(message: str) -> typer.Exit:
     return typer.Exit(1)
 
 
+def new_tab_command(name: str, path: Path, *, command: str | None, focus: bool) -> list[str]:
+    """The `zellij action new-tab` that opens the tab NAME at PATH, running the shell command COMMAND in it if given.
+
+    `--layout default` names the built-in layout rather than the session's
+    new_tab_template, because a resurrected session's template pins its pane to
+    the session's absolute cwd, which overrides `--cwd`.
+
+    COMMAND is the tab's own command rather than keys typed into a shell, so the
+    zellij server starts it and is its parent: nothing ties it to whoever ran
+    `new`, which returns as soon as the tab exists. Typing it in instead would
+    need the pane's id and a wait for its shell to be ready to read.
+    """
+    new_tab = ["zellij", "action", "new-tab", "--name", name, "--layout", "default", "--cwd", str(path)]
+    if not focus:
+        new_tab.append("--no-focus")
+    if command is not None:
+        new_tab += ["--", "bash", "-c", command]
+    return new_tab
+
+
+def attached_client_count(listing: str) -> int | None:
+    """How many clients `zellij action list-clients` lists, or None for an empty listing.
+
+    The listing is a header line followed by a row per client, so a header alone
+    means nobody is attached. Empty stdout is zellij's occasional exit-0 non-answer
+    (the race `list_tabs` retries), and reading it as zero clients would attach a
+    second client beside a real one.
+    """
+    lines = listing.splitlines()
+    if not lines:
+        return None
+    return sum(1 for line in lines[1:] if line.strip())
+
+
+ATTACH_WAIT = timedelta(seconds=10)
+
+
+@contextmanager
+def some_client_attached(session: str) -> Iterator[None]:
+    """Hold a throwaway client on SESSION while nobody is attached to it, so a tab opened meanwhile survives.
+
+    zellij 0.45 sizes a new tab from the clients viewing the session, and with
+    none it is 0x0: its layout fails with "Not enough room for panes" (only in
+    the zellij log), the empty tab is discarded when a client next attaches, and
+    the pane's command keeps running with no tab to reach it through, holding
+    every byte it writes (zellij-org/zellij#5594). A client is needed only at
+    the moment of creation: the tab keeps the size this one lends it until a real
+    client views it and resizes it. Remove this once a release carries the fix
+    (zellij-org/zellij#5612).
+    """
+    for _ in range(3):
+        count = attached_client_count(run("zellij", "action", "list-clients").stdout)
+        if count is not None:
+            break
+    else:
+        raise fail("zellij action list-clients printed nothing, so whether anyone is attached is unknown")
+    if count:
+        yield
+        return
+
+    controller, terminal = pty.openpty()
+    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
+    # `attach` refuses the session its own ZELLIJ_SESSION_NAME names, as an attempt to nest.
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID")
+    }
+    client = subprocess.Popen(
+        ["zellij", "attach", session],
+        stdin=terminal,
+        stdout=terminal,
+        stderr=terminal,
+        env=environment | {"TERM": "xterm-256color"},
+        start_new_session=True,
+    )
+    os.close(terminal)
+    # The client blocks once the pty's buffer fills with frames nobody reads.
+    threading.Thread(target=drain, args=(controller,), daemon=True).start()
+    try:
+        deadline = time.monotonic() + ATTACH_WAIT.total_seconds()
+        while not attached_client_count(run("zellij", "action", "list-clients").stdout):
+            if client.poll() is not None or time.monotonic() > deadline:
+                raise fail(f"a client could not attach to {session}, so a new tab there would be discarded")
+            time.sleep(0.02)
+        yield
+    finally:
+        client.terminate()
+        client.wait()
+        os.close(controller)
+
+
+def drain(descriptor: int) -> None:
+    """Read DESCRIPTOR until it closes, discarding what arrives."""
+    try:
+        while os.read(descriptor, 65536):
+            pass
+    except OSError:
+        pass
+
+
 @app.command()
 def new(
     repo: Annotated[Path, typer.Argument(help="Any path in the clone, or in one of its worktrees.")],
     branch: Annotated[str, typer.Argument(help="Branch to work on.")],
+    command: Annotated[
+        str | None,
+        typer.Option(
+            help="Shell command the tab runs in place of a shell, through `bash -c`. When it exits, Enter runs it again and Ctrl+C closes the pane."
+        ),
+    ] = None,
+    focus: Annotated[bool, typer.Option(help="Switch to the new tab; --no-focus leaves every client where it is.")] = True,
+    stack_on: Annotated[
+        str | None,
+        typer.Option(
+            help="Local branch to create BRANCH from, recorded as its parent so its pull request targets that branch.",
+            show_default=False,
+        ),
+    ] = None,
 ) -> None:
     """Open BRANCH in a worktree beside the clone, in a new zellij tab.
 
     The worktree lands at <repo>.worktrees/<branch>. A branch that already exists,
-    locally or on origin, is checked out as it is. Any other is created from
-    origin/HEAD with no upstream, so the first push tracks origin/<branch> rather
-    than the default branch. Running this again for a worktree that exists opens
-    another tab on it.
+    locally or on origin, is checked out as it is. Any other is created from the
+    default branch of the remote `git-base-remote` names, a fork's parent when
+    the clone has one, with no upstream, so the first push tracks
+    origin/<branch> rather than the default branch. Running this again for a
+    worktree that exists opens another tab on it, and one whose directory was
+    deleted outside git is pruned and checked out afresh.
+
+    --stack-on creates BRANCH from a local branch instead, again with no
+    upstream, and records it as `branch.<branch>.gh-merge-base`, the key
+    `gh pr create` reads, so `git land` opens BRANCH's pull request against
+    it until its own merges. A branch that already exists is refused unless that
+    is the parent it already records, since --stack-on can't change where it
+    started.
+
+    The branch the clone itself has checked out, usually the default branch,
+    opens in the clone, with no worktree, since git refuses a second checkout of
+    it.
 
     The tab is named <repo>:<branch>, and every pane opened in it, floating
-    ones included, starts in the worktree. When the clone has a pre-commit
+    ones included, starts in the worktree (or the clone). When the clone has a pre-commit
     config and its git hook is missing, or pinned to an interpreter that is
     gone, a floating pane in the new tab installs it.
+
+    The session is the one ZELLIJ_SESSION_NAME names, which zellij sets in each
+    of its panes and `serve`'s unit sets for itself.
     """
-    if not os.environ.get("ZELLIJ"):
-        raise fail("not inside a zellij session")
+    if not os.environ.get("ZELLIJ_SESSION_NAME"):
+        raise fail("ZELLIJ_SESSION_NAME is unset, so there is no zellij session to open a tab in")
 
     clone = clone_of(repo)
-    path = worktrees_root(clone) / branch
+    # git's own rules for a branch name, which also refuse `..` and a leading `-`,
+    # so the name cannot climb out of <repo>.worktrees/ or read as a flag below.
+    branch = git(clone, "check-ref-format", "--branch", branch)
+    if stack_on is not None:
+        stack_on = git(clone, "check-ref-format", "--branch", stack_on)
+    path = checkout_path(clone, branch, git(clone, "branch", "--show-current") or None)
 
-    if not path.exists():
-        git(clone, "fetch", "--quiet", "origin")
+    if path != clone and not path.exists():
+        # A worktree whose directory was deleted outside git stays registered,
+        # and `worktree add` refuses its path, and its branch, until it is pruned.
+        # Pruning drops only registrations whose directory is gone and that are not locked.
+        git(clone, "worktree", "prune")
+        base = git(clone, "base-remote")
+        git(clone, "fetch", "--quiet", "--multiple", *dict.fromkeys(("origin", base)))
         exists = any(
             run("git", "-C", clone, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0
             for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}")
         )
         if exists:
+            refuse_restacking(clone, branch, stack_on)
             # A branch only on origin gets a local one tracking it, by git's own DWIM.
             git(clone, "worktree", "add", path, branch)
+        elif stack_on is None:
+            git(clone, "worktree", "add", "--no-track", "-b", branch, path, f"{base}/HEAD")
         else:
-            git(clone, "worktree", "add", "--no-track", "-b", branch, path, "origin/HEAD")
+            # refs/heads/ so a tag of the same name can't stand in for the branch.
+            git(clone, "worktree", "add", "--no-track", "-b", branch, path, f"refs/heads/{stack_on}")
+            git(clone, "config", f"branch.{branch}.gh-merge-base", stack_on)
+    else:
+        refuse_restacking(clone, branch, stack_on)
 
-    # `--layout default` names the built-in layout rather than the session's
-    # new_tab_template, because a resurrected session's template pins its pane to
-    # the session's absolute cwd, which overrides `--cwd`. new-tab prints the tab's id.
-    tab_id = run(
-        "zellij", "action", "new-tab", "--name", tab_name(clone, branch), "--layout", "default", "--cwd", path
-    ).stdout.strip()
+    with some_client_attached(os.environ["ZELLIJ_SESSION_NAME"]):
+        # new-tab prints the tab's id.
+        tab_id = run(*new_tab_command(tab_name(clone, branch), path, command=command, focus=focus)).stdout.strip()
 
     # Hooks live in the clone's git dir, shared by every worktree, so one install
     # covers them all. It runs from the clone rather than the worktree because the
     # hook pins the interpreter that installed it, and a worktree's venv is gone
-    # after `manage-worktrees done`. That pin is also why a hook can stop working: a uv cache
-    # interpreter is gone after `tidy`. A working hook is left alone, since in a
+    # after `manage-worktrees done`. That pin is also why a hook can go stale: one installed
+    # through uvx pins a uv cache interpreter, gone after `tidy`, and one through mise pins a
+    # version gone after an upgrade. A working hook is left alone, since in a
     # uv project the install goes through `uv run`, which syncs the clone's venv.
     # When one is needed it runs in a floating pane of the new tab rather than
     # here, so opening the tab never waits on it and its output lands in the tab
@@ -171,6 +405,23 @@ def new(
             "--close-on-exit", "--",
             "bash", "-c", "pre-commit-run install || read -rsn1 -p 'pre-commit install failed; press any key to close'",
         )
+
+
+def refuse_restacking(clone: Path, branch: str, stack_on: str | None) -> None:
+    """Fail when STACK_ON asks an existing BRANCH to start from a parent other than the one it records."""
+    if stack_on is None:
+        return
+    if git(clone, "config", "--get", f"branch.{branch}.gh-merge-base", check=False) == stack_on:
+        return
+    raise fail(
+        f"{branch} exists already, so --stack-on can't choose where it starts. To have its pull request target "
+        f"{stack_on} anyway: git config branch.{branch}.gh-merge-base {stack_on}"
+    )
+
+
+def checkout_path(clone: Path, branch: str, in_clone: str | None) -> Path:
+    """Where `new` opens BRANCH: the clone when BRANCH is IN_CLONE, the branch the clone has checked out, else its worktree."""
+    return clone if branch == in_clone else worktrees_root(clone) / branch
 
 
 def pinned_python(hook: str) -> Path | None:
@@ -303,26 +554,73 @@ def list_tabs(attempts: int = 3) -> list[dict[str, Any]] | None:
 
 @app.callback(invoke_without_command=True)
 def pick(context: typer.Context) -> None:
-    """With no command, pick a clone, then one of its worktrees or a new branch, and open it as `new` does.
+    """With no command, pick a clone, then its own branch, one of its worktrees, a local branch, or a new branch, and open it as `new` does.
 
-    Typing narrows each list to the names containing the text, ignoring case, and Enter takes the
-    highlighted one. Up, Down, Tab, Shift+Tab, Ctrl+N, Ctrl+P and Ctrl+K move the highlight, Backspace
-    deletes a character and Ctrl+U the whole query. Escape goes back from the branches to the clones,
-    and leaves from the clones; Ctrl+C leaves from either.
+    The clone's own branch, marked ◆, comes first and opens in the clone, with no worktree. The local
+    branches listed are those checked out nowhere, most recent first; picking one gives it a worktree.
+    A new branch starts from the default branch, or, from the rows under it, stacked on a worktree's
+    branch, as `new --stack-on` does.
+    A repository not cloned yet is `clone`'s job, which ends in this picker at the new clone's branches.
+
+    Typing narrows each list to the names containing the text, ignoring case, with one the text names
+    exactly first, and Enter takes the highlighted one. Up, Down, Tab, Shift+Tab, Ctrl+N, Ctrl+P and
+    Ctrl+K move the highlight, and the query edits as a shell's line does (Left, Right, Ctrl+A, Ctrl+E,
+    Ctrl+W, Ctrl+U and the rest). Escape goes back from the branches to the clones, and leaves from the
+    clones; Ctrl+C leaves from either.
     """
     if context.invoked_subcommand is not None:
         return
     if not os.environ.get("ZELLIJ"):
         raise fail("not inside a zellij session")
+    pick_and_open(ChoosingClone(search=EMPTY_SEARCH))
 
-    sections = tuple(Section(title=f"~/{root.name}", clones=discover_clones(root)) for root in CLONE_ROOTS)
+
+def pick_and_open(start: Choosing) -> None:
+    """Run the picker from START, and open what it chose, if anything."""
     # Read up front, all of them, so stepping the picker never waits on git; it takes milliseconds.
-    branches = {clone: worktree_branches(clone) for section in sections for clone in section.clones}
-    opening = asyncio.run(choose_opening(sections, branches, title="worktrees"))
-    if opening is None:
+    sections, branches = read_clones()
+    if (opening := asyncio.run(run_chooser(sections, branches, start, title="worktrees"))) is None:
         return
     typer.echo(f"opening {tab_name(opening.clone, opening.branch)}")
-    new(opening.clone, opening.branch)
+    new(opening.clone, opening.branch, stack_on=opening.stack_on)
+
+
+@app.command()
+def clone(
+    repository: Annotated[str, typer.Argument(help="OWNER/REPO, or a github.com URL.")],
+    into: Annotated[
+        Path | None,
+        typer.Option(help="The root to clone under; the first without a clone of that name when not given.", show_default=False),
+    ] = None,
+) -> None:
+    """Clone REPOSITORY under one of the roots the picker lists, with `gh repo clone`, then pick its branch as the picker does.
+
+    The clone lands at <root>/<repo>, and `gh` gives a fork its `upstream`
+    remote, which `new` branches from. A root that already holds a clone of that
+    name is refused.
+    """
+    if not os.environ.get("ZELLIJ"):
+        raise fail("not inside a zellij session")
+    match clone_target(repository, None if into is None else into.expanduser().absolute(), read_sections()):
+        case Rejection(message=message):
+            raise fail(message)
+        case Cloning() as cloning:
+            typer.echo(f"cloning {cloning.repository.slug} into {cloning.path}")
+            run(*clone_command(cloning))
+            pick_and_open(ChoosingBranch(clone_search=EMPTY_SEARCH, clone=cloning.path, search=EMPTY_SEARCH))
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def read_clones() -> tuple[tuple[Section, ...], dict[Path, Branches]]:
+    """Every clone under CLONE_ROOTS, a section per root, and the branches of each that `new` can open."""
+    sections = read_sections()
+    return sections, {clone: read_branches(clone) for section in sections for clone in section.clones}
+
+
+def read_sections() -> tuple[Section, ...]:
+    """Every clone under CLONE_ROOTS, a section per root, without the git calls reading their branches takes."""
+    return tuple(Section(root=root, clones=discover_clones(root)) for root in CLONE_ROOTS)
 
 
 def discover_clones(root: Path) -> tuple[Path, ...]:
@@ -336,34 +634,75 @@ def discover_clones(root: Path) -> tuple[Path, ...]:
     return tuple(sorted(path for path in root.iterdir() if (path / ".git").is_dir()))
 
 
-def parse_worktree_branches(porcelain: str, clone: Path) -> tuple[str, ...]:
-    """The branches of the worktrees `new` made for CLONE, from `git worktree list --porcelain`.
+@dataclass(frozen=True, slots=True)
+class Branches:
+    """The branches of one clone that `new` can open: the one the clone has checked out, then the two lists the picker shows."""
 
+    in_clone: str | None
+    worktrees: tuple[str, ...]
+    without_worktree: tuple[str, ...]
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """Every branch `new` can open from these, in the order the picker lists them."""
+        return (*(() if self.in_clone is None else (self.in_clone,)), *self.worktrees, *self.without_worktree)
+
+
+def parse_branches(porcelain: str, heads: str, clone: Path) -> Branches:
+    """CLONE's branches, from `git worktree list --porcelain` and its local branch names one per line.
+
+    The first record is always the clone itself, and its branch, if it has one, `new` opens there.
     Only a worktree at <repo>.worktrees/<branch> counts, since `new` would put the branch anywhere
-    else and fail. CLONE has to be the path git reports, symlinks resolved, for that to match.
+    else and fail. CLONE has to be the path git reports, symlinks resolved, for that to match. A
+    branch checked out anywhere else is in neither list, since git refuses a second worktree on it.
+    HEADS keeps its order, which is most recent first.
     """
     root = worktrees_root(clone)
-    branches = []
+    in_clone = None
+    worktrees = []
+    checked_out = set()
     for record in porcelain.strip().split("\n\n"):
         fields = dict(line.partition(" ")[::2] for line in record.splitlines())
         # A detached worktree has no branch line, and is nothing `new` can open by name.
-        branch = fields.get("branch", "").removeprefix("refs/heads/")
-        if branch and Path(fields["worktree"]) == root / branch:
-            branches.append(branch)
-    return tuple(sorted(branches))
+        if not (branch := fields.get("branch", "").removeprefix("refs/heads/")):
+            continue
+        checked_out.add(branch)
+        if Path(fields["worktree"]) == clone:
+            in_clone = branch
+        elif Path(fields["worktree"]) == root / branch:
+            worktrees.append(branch)
+    return Branches(
+        in_clone=in_clone,
+        worktrees=tuple(sorted(worktrees)),
+        without_worktree=tuple(head for head in heads.splitlines() if head and head not in checked_out),
+    )
 
 
-def worktree_branches(clone: Path) -> tuple[str, ...]:
-    """The branches of CLONE's worktrees that `new` can reopen."""
-    return parse_worktree_branches(git(clone, "worktree", "list", "--porcelain"), clone.resolve())
+def read_branches(clone: Path) -> Branches:
+    """The branches of CLONE that `new` can open: its own, its worktrees' to reopen, and the local ones checked out nowhere."""
+    return parse_branches(
+        git(clone, "worktree", "list", "--porcelain"),
+        # lstrip rather than :short, which disambiguates a branch sharing a tag's name as heads/<name>.
+        git(clone, "for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=2)", "refs/heads/"),
+        clone.resolve(),
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class Section:
     """The clones under one root, listed under its heading."""
 
-    title: str
+    root: Path
     clones: tuple[Path, ...]
+
+    @property
+    def title(self) -> str:
+        """The root as the heading names it, relative to the home directory every root is directly under."""
+        return f"~/{self.root.name}"
+
+    def has_clone_named(self, name: str) -> bool:
+        """Whether a clone already sits where cloning a repository called NAME under this root would put it."""
+        return any(clone.name == name for clone in self.clones)
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,6 +711,87 @@ class Opening:
 
     clone: Path
     branch: str
+    stack_on: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Stacked:
+    """A new branch to create from another, as a row of the branch list offers it."""
+
+    branch: str
+    stack_on: str
+
+
+@dataclass(frozen=True, slots=True)
+class Repository:
+    """A GitHub repository to clone."""
+
+    owner: str
+    name: str
+
+    @property
+    def slug(self) -> str:
+        """OWNER/NAME, as `gh repo clone` takes it."""
+        return f"{self.owner}/{self.name}"
+
+
+# OWNER/REPO, alone or as a github.com URL (HTTPS or SSH), which may go on past the
+# repository (/tree/main, /pull/12, ?tab=readme, #readme) when copied from a browser.
+# GitHub limits an owner to letters, digits, and hyphens, never leading, and a
+# repository to those plus `.` and `_`. The leading hyphen matters beyond GitHub's
+# rule: an owner starting with one would reach `gh repo clone` as a flag.
+REPOSITORY = re.compile(
+    r"(?:https?://(?:www\.)?github\.com/|git@github\.com:)?"
+    r"(?P<owner>[A-Za-z0-9][A-Za-z0-9-]*)/(?P<name>[A-Za-z0-9._-]+?)(?:\.git)?(?:[/?#].*)?"
+)
+
+
+def parse_repository(query: str) -> Repository | None:
+    """The repository QUERY names, or None when it names none.
+
+    `.` and `..` match the pattern but would put the clone at its root or above it.
+    """
+    if (match := REPOSITORY.fullmatch(query.strip())) is None or match["name"] in (".", ".."):
+        return None
+    return Repository(owner=match["owner"], name=match["name"])
+
+
+@dataclass(frozen=True, slots=True)
+class Cloning:
+    """A repository to clone under ROOT."""
+
+    repository: Repository
+    root: Path
+
+    @property
+    def path(self) -> Path:
+        """Where the clone lands, which is where `discover_clones` will find it."""
+        return self.root / self.repository.name
+
+
+def clone_target(repository: str, root: Path | None, sections: tuple[Section, ...]) -> Cloning | Rejection:
+    """Where cloning the repository REPOSITORY names goes, under ROOT or the first root free for it, or why it cannot.
+
+    `clone` and the page's clone form both decide through this, so a root is
+    only ever one the picker lists, and a clone never lands on one already there.
+    """
+    if (parsed := parse_repository(repository)) is None:
+        return Rejection(HTTPStatus.BAD_REQUEST, "Name the repository to clone as OWNER/REPO, or paste its github.com URL.")
+    if root is None:
+        if (section := next((section for section in sections if not section.has_clone_named(parsed.name)), None)) is None:
+            return Rejection(HTTPStatus.CONFLICT, f"Every root already has a clone named {parsed.name}.")
+    elif (section := next((section for section in sections if section.root == root), None)) is None:
+        return Rejection(
+            HTTPStatus.BAD_REQUEST, f"Clone under one of {', '.join(section.title for section in sections)}, not {root}."
+        )
+    elif section.has_clone_named(parsed.name):
+        return Rejection(HTTPStatus.CONFLICT, f"{section.title} already has a clone named {parsed.name}.")
+    return Cloning(repository=parsed, root=section.root)
+
+
+def clone_command(cloning: Cloning) -> list[str]:
+    """The `gh repo clone` that makes CLONING, with `--` so no repository can read as a flag."""
+    return ["gh", "repo", "clone", "--", cloning.repository.slug, str(cloning.path)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -392,25 +812,30 @@ class Option[T]:
 type Row[T] = Heading | Option[T]
 
 
-def contains(query: str, name: str) -> bool:
-    """Whether NAME contains QUERY, ignoring case."""
-    return query.casefold() in name.casefold()
-
-
 def clone_rows(sections: tuple[Section, ...], query: str) -> tuple[Row[Path], ...]:
     """The clones whose name contains QUERY, under the heading of each section that has any."""
     rows: list[Row[Path]] = []
     for section in sections:
-        if matched := [clone for clone in section.clones if contains(query, clone.name)]:
+        if matched := substring_matches(query, section.clones, key=lambda clone: clone.name):
             rows += [Heading(section.title), *(Option(clone.name, clone) for clone in matched)]
     return tuple(rows)
 
 
-def branch_rows(branches: tuple[str, ...], query: str) -> tuple[Row[str], ...]:
-    """The worktree branches containing QUERY, then QUERY as a new branch unless it names one of them."""
-    rows: list[Row[str]] = [Option(branch, branch) for branch in branches if contains(query, branch)]
-    if (name := query.strip()) and name not in branches:
+def branch_rows(branches: Branches, query: str) -> tuple[Row[str | Stacked], ...]:
+    """The branches containing QUERY: the clone's own first, marked, then each list that has any under its heading, then QUERY as a new branch unless it names one.
+
+    A new branch is offered from the default branch first, so Enter keeps doing the usual thing, then stacked
+    on each worktree's branch, every one rather than those matching QUERY, which is the new branch's name.
+    """
+    in_clone = () if branches.in_clone is None else (branches.in_clone,)
+    rows: list[Row[str | Stacked]] = [Option(f"◆ {branch} (the clone, no worktree)", branch) for branch in substring_matches(query, in_clone)]
+    for heading, names in (("worktrees", branches.worktrees), ("branches", branches.without_worktree)):
+        if matched := substring_matches(query, names):
+            rows += [Heading(heading), *(Option(branch, branch) for branch in matched)]
+    if (name := query.strip()) and name not in branches.names:
         rows.append(Option(f"+ new branch {name}", name))
+        if branches.worktrees:
+            rows += [Heading("or stack it on"), *(Option(f"+ {name} on {parent}", Stacked(name, parent)) for parent in branches.worktrees)]
     return tuple(rows)
 
 
@@ -424,18 +849,14 @@ class Search:
     """A menu's query and which of its options is highlighted, counting options only."""
 
     query: str
-    highlighted: int
+    highlight: Highlight
 
     def edited(self, query: str) -> Search:
-        """A changed query highlights its first option, since the old index points into a different list."""
-        return self if query == self.query else Search(query=query, highlighted=0)
-
-    def moved(self, by: int, option_count: int) -> Search:
-        """The highlight moved BY options, wrapping at either end."""
-        return replace(self, highlighted=(self.highlighted + by) % option_count) if option_count else self
+        """A changed query highlights its first option, since the old highlight is on a different list."""
+        return self if query == self.query else Search(query=query, highlight=Highlight())
 
 
-EMPTY_SEARCH = Search(query="", highlighted=0)
+EMPTY_SEARCH = Search(query="", highlight=Highlight())
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,30 +875,21 @@ DOWN_KEYS = frozenset({Key.Down, Key.Tab, Key.ControlN})
 UP_KEYS = frozenset({Key.Up, Key.BackTab, Key.ControlP, Key.ControlK})
 
 
-def navigate[T](search: Search, rows: tuple[Row[T], ...], event: InputEvent) -> Search | Chosen[T] | Back:
-    """What one key press or paste does to a menu showing ROWS for SEARCH's query."""
+def navigate[T](search: Search, rows: tuple[Row[T], ...], event: InputEvent) -> Search | Chosen[T] | Back | None:
+    """What a key that picks does to a menu showing ROWS for SEARCH's query, or `None` for one the query's field edits with."""
     choices = options(rows)
     match event:
         case KeyPressed(key=Key.Escape):
             return Back()
         # Enter typed ahead, before the terminal goes raw, has had its \r turned into \n (Ctrl+J) by the tty.
-        case KeyPressed(key=Key.Enter | Key.ControlJ) if choices:
-            return Chosen(choices[search.highlighted].value)
+        case KeyPressed(key=Key.Enter | Key.ControlJ) if (index := search.highlight.index_in(choices)) is not None:
+            return Chosen(choices[index].value)
         case KeyPressed(key=key) if key in DOWN_KEYS:
-            return search.moved(1, len(choices))
+            return replace(search, highlight=search.highlight.moved(choices, 1))
         case KeyPressed(key=key) if key in UP_KEYS:
-            return search.moved(-1, len(choices))
-        case KeyPressed(key=Key.Backspace):
-            return search.edited(search.query[:-1])
-        case KeyPressed(key=Key.ControlU):
-            return search.edited("")
-        # Text is one character; every named key is longer ("enter", "alt+b"), so length tells them apart.
-        case KeyPressed(key=key) if len(key) == 1 and key.isprintable():
-            return search.edited(search.query + key)
-        case Pasted(text=text):
-            return search.edited(search.query + "".join(c for c in text if c.isprintable()))
+            return replace(search, highlight=search.highlight.moved(choices, -1))
         case _:
-            return search
+            return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -498,26 +910,28 @@ class ChoosingBranch:
 
 @dataclass(frozen=True, slots=True)
 class Finished:
-    """The picker is done, having chosen OPENING, or nothing if it was left."""
+    """The picker is done, having chosen CHOSEN, or nothing if it was left."""
 
-    opening: Opening | None
+    chosen: Opening | None
 
 
-type Picking = ChoosingClone | ChoosingBranch | Finished
+type Choosing = ChoosingClone | ChoosingBranch
+type Picking = Choosing | Finished
 
 
 def step(
-    picking: Picking, event: InputEvent, sections: tuple[Section, ...], branches: Mapping[Path, tuple[str, ...]]
-) -> Picking:
-    """The picker after one more key press or paste.
+    picking: Choosing,
+    event: InputEvent,
+    sections: tuple[Section, ...],
+    branches: Mapping[Path, Branches],
+) -> Picking | None:
+    """The picker after a key that picks rather than edits, or `None` for an event the query's field handles.
 
-    Every input goes through here, applied to the latest state, so keys typed faster than the screen
-    redraws (type-ahead while the picker starts, say) land as if each had been seen.
+    The component steps from the latest state, so keys typed faster than the screen redraws (type-ahead
+    while the picker starts, say) land as if each had been seen.
     """
-    if isinstance(picking, Finished):
-        return picking
     if event == KeyPressed(key=Key.ControlC):
-        return Finished(opening=None)
+        return Finished(chosen=None)
 
     match picking:
         case ChoosingClone(search=search):
@@ -525,72 +939,134 @@ def step(
                 case Chosen(value=clone):
                     return ChoosingBranch(clone_search=search, clone=clone, search=EMPTY_SEARCH)
                 case Back():
-                    return Finished(opening=None)
+                    return Finished(chosen=None)
                 case Search() as moved:
                     return ChoosingClone(search=moved)
+                case None:
+                    return None
                 case _ as unreachable:
                     assert_never(unreachable)
         case ChoosingBranch(clone_search=clone_search, clone=clone, search=search):
             match navigate(search, branch_rows(branches[clone], search.query), event):
-                case Chosen(value=branch):
-                    return Finished(opening=Opening(clone=clone, branch=branch))
+                case Chosen(value=Stacked(branch=branch, stack_on=stack_on)):
+                    return Finished(chosen=Opening(clone=clone, branch=branch, stack_on=stack_on))
+                case Chosen(value=str() as branch):
+                    return Finished(chosen=Opening(clone=clone, branch=branch, stack_on=None))
                 case Back():
                     return ChoosingClone(search=clone_search)
                 case Search() as moved:
                     return replace(picking, search=moved)
+                case None:
+                    return None
                 case _ as unreachable:
                     assert_never(unreachable)
         case _ as unreachable:
             assert_never(unreachable)
 
 
+def queried(picking: Picking, edit: Callable[[str], str]) -> Picking:
+    """The picker with the current step's query edited; a finished picker has none."""
+    match picking:
+        case ChoosingClone(search=search):
+            return ChoosingClone(search=search.edited(edit(search.query)))
+        case ChoosingBranch(search=search):
+            return replace(picking, search=search.edited(edit(search.query)))
+        case Finished():
+            return picking
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def query_of(picking: Picking) -> str:
+    """The current step's query, or nothing once the picker is finished."""
+    return "" if isinstance(picking, Finished) else picking.search.query
+
+
+def trimmed(event: InputEvent) -> InputEvent:
+    """A paste without the line break a copied line ends with, which the field would make a trailing space."""
+    return Pasted(text=event.text.rstrip("\r\n")) if isinstance(event, Pasted) else event
+
+
+def query_row(field: TextInput) -> Div:
+    """The query after its prompt, with the cursor drawn over the cell it's in."""
+    return Div(
+        style=row | overflow_x_scroll | stick_to_end_x,
+        children=(
+            Text(content="> ", style=text_wrap_none | text_color("slate", 400)),
+            Text(content=field.before_cursor, style=text_wrap_none),
+            Text(
+                content=field.at_cursor,
+                handle=field.cursor_cell,
+                style=text_wrap_none | text_color("slate", 900) | text_bg("sky", 300),
+            ),
+            Text(content=field.after_cursor, style=text_wrap_none),
+        ),
+    )
+
+
 def view(
-    picking: ChoosingClone | ChoosingBranch, sections: tuple[Section, ...], branches: Mapping[Path, tuple[str, ...]]
+    picking: Choosing, sections: tuple[Section, ...], branches: Mapping[Path, Branches]
 ) -> tuple[str, Search, tuple[Row[object], ...]]:
     """The title, search and rows the current step shows."""
     match picking:
         case ChoosingClone(search=search):
             return "a clone", search, clone_rows(sections, search.query)
         case ChoosingBranch(clone=clone, search=search):
-            return f"{clone.name}: a worktree, or type a new branch", search, branch_rows(branches[clone], search.query)
+            return f"{clone.name}: the clone, a worktree, a branch, or type a new one", search, branch_rows(branches[clone], search.query)
         case _ as unreachable:
             assert_never(unreachable)
 
 
 @component
 def chooser(
-    sections: tuple[Section, ...], branches: Mapping[Path, tuple[str, ...]], choose: Callable[[Opening], None]
+    sections: tuple[Section, ...], branches: Mapping[Path, Branches], start: Choosing, choose: Callable[[Opening], None]
 ) -> Div:
-    picking, set_picking = use_state(lambda: ChoosingClone(search=EMPTY_SEARCH))
-    send_control = use_controls()
+    def initial() -> Picking:
+        """START, typed as any state the picker can reach, which `use_state` takes its type from."""
+        return start
 
-    async def finish() -> None:
-        if not isinstance(picking, Finished):
-            return
-        if picking.opening is not None:
-            choose(picking.opening)
-        send_control(Quit())
+    picking, set_picking = use_state(initial)
+    row_handle, _ = use_state(ElementHandle)
+    field = use_text_input(
+        query_of(picking), lambda edit: query_of(set_picking(lambda latest: queried(latest, edit))), auto_focus=True
+    )
 
-    use_effect(finish, deps=(picking,))
-
-    def on_input(event: InputEvent, _: Receiver) -> InputResponse:
-        if not isinstance(event, KeyPressed | Pasted):
-            return None
-        set_picking(lambda latest: step(latest, event, sections, branches))
-        return ()
+    def on_input(event: InputEvent, receiver: Receiver) -> InputResponse:
+        now = get_state(set_picking)
+        # Keys typed ahead of the Quit, after the choice, choose nothing more.
+        if isinstance(now, Finished):
+            return ()
+        scroll = ScrollIntoView(row_handle, block="nearest")
+        match step(now, event, sections, branches):
+            case None:
+                if (controls := response_controls(field.on_input(trimmed(event), receiver))) is None:
+                    return None
+                return (*controls, scroll)
+            case Finished(chosen=chosen) as finished:
+                set_picking(finished)
+                if chosen is not None:
+                    choose(chosen)
+                return Quit()
+            case ChoosingClone() | ChoosingBranch() as moved:
+                set_picking(moved)
+                return scroll
+            case _ as unreachable:
+                assert_never(unreachable)
 
     if isinstance(picking, Finished):
         return Div(style=full)
     title, search, rows = view(picking, sections, branches)
     choices = options(rows)
-    highlighted = choices[search.highlighted] if choices else None
+    highlighted = choices[index] if (index := search.highlight.index_in(choices)) is not None else None
 
     def row_text(row: Row[object]) -> Text:
         match row:
             case Heading(title=heading):
                 return Text(content=heading, style=text_wrap_none | text_bold | text_color("slate", 400))
             case Option(label=label) if row is highlighted:
-                return Text(content=f"  {label}", style=text_wrap_none | text_bold | text_color("amber", 300))
+                return Text(
+                    content=f"  {label}", handle=row_handle, style=text_wrap_none | text_bold | text_color("amber", 300)
+                )
             case Option(label=label):
                 return Text(content=f"  {label}", style=text_wrap_none | text_color("slate", 300))
             case _ as unreachable:
@@ -601,14 +1077,7 @@ def chooser(
         on_input=on_input,
         children=(
             Text(content=title, style=text_wrap_none | text_color("slate", 400)),
-            Div(
-                style=row | overflow_x_scroll | stick_to_end_x,
-                children=(
-                    Text(content="> ", style=text_wrap_none | text_color("slate", 400)),
-                    Text(content=search.query, style=text_wrap_none),
-                    Text(content=" ", style=text_wrap_none | text_bg("sky", 300)),
-                ),
-            ),
+            query_row(field),
             Div(
                 style=col | fill(1) | overflow_y_scroll,
                 children=tuple(row_text(row) for row in rows)
@@ -618,27 +1087,713 @@ def chooser(
     )
 
 
-async def choose_opening(
-    sections: tuple[Section, ...], branches: Mapping[Path, tuple[str, ...]], **app_options: object
+async def run_chooser(
+    sections: tuple[Section, ...], branches: Mapping[Path, Branches], start: Choosing, **app_options: object
 ) -> Opening | None:
-    """Run the picker until it quits, and return what it chose, if anything."""
+    """Run the picker from START until it quits, and return what it chose, if anything."""
     chosen: list[Opening] = []
-    await counterweight_app(chooser(sections, branches, chosen.append), **app_options)
+    await counterweight_app(chooser(sections, branches, start, chosen.append), **app_options)
     return chosen[-1] if chosen else None
+
+
+@app.command()
+def serve(
+    port: Annotated[int, typer.Option(help="Port to listen on.")] = 3002,
+    host: Annotated[str, typer.Option(help="Address to bind.")] = "127.0.0.1",
+) -> None:
+    """Serve a web page that runs `new` with Claude as the tab's command, for opening a worktree from a phone.
+
+    Pick a clone, name a branch, and the tab opens with Claude in it; Remote
+    Control then lists that session in the Claude app as <repo>:<branch>. The
+    tab opens with `--no-focus`, so whoever is looking at the session stays
+    where they are. A second form clones a repository with `gh repo clone`
+    under a root, after which the first form has it selected.
+
+    Both forms work without JavaScript. htmx refreshes the branch suggestions,
+    and the worktree branches a new one can stack on, when the repository changes, and waits on the page for Claude's Remote
+    Control session to connect.
+
+    Meant to sit behind the exe.dev HTTPS proxy, which is private, so reaching
+    the page takes an exe.dev login with access to the box: the same gate as
+    VS Code on 3001, which hands the same people a terminal. A POST is refused
+    unless its Origin is the page the proxy served, so a page elsewhere cannot
+    submit the forms with that login's cookie.
+
+    Clones and openings run one at a time, so two submits for one branch cannot
+    race each other through `git worktree add`, while the page goes on answering
+    during a long clone.
+    """
+    if not os.environ.get("ZELLIJ_SESSION_NAME"):
+        raise fail("ZELLIJ_SESSION_NAME is unset, so there is no zellij session to open tabs in")
+    box = Box(
+        name=socket.gethostname().split(".")[0],
+        read_sections=read_sections,
+        read_branches=read_branches,
+        read_sessions=lambda: remote_sessions(read_session_records(CLAUDE_SESSIONS)),
+        run=run_bounded,
+        changing=asyncio.Lock(),
+    )
+    asyncio.run(serve_until_stopped(web_app(box), host, port))
+
+
+async def serve_until_stopped(asgi: ASGIApp, host: str, port: int) -> None:
+    """Serve ASGI on HOST:PORT until the process is stopped."""
+    async with serving(asgi, host=host, port=port):
+        typer.echo(
+            f"manage-worktrees: serving on http://{host}:{port}/ for session {os.environ['ZELLIJ_SESSION_NAME']}", err=True
+        )
+        await sleep_forever()
+
+
+@dataclass(frozen=True, slots=True)
+class Box:
+    """The machine the page acts on, as its handlers reach it: its name, what they read from it, and how they run commands on it.
+
+    The reads and the runner are passed in rather than called directly so the
+    self-tests can drive the page with no git, zellij, or Claude.
+    """
+
+    name: str
+    read_sections: Callable[[], tuple[Section, ...]]
+    read_branches: Callable[[Path], Branches]
+    read_sessions: Callable[[], tuple[RemoteSession, ...]]
+    # (what errors call it, command, timeout) -> None on success, or why it failed.
+    run: Callable[[str, list[str], timedelta], Awaitable[str | None]]
+    # Held around each command that changes the box, and the read it was decided
+    # on, so two submissions cannot race through `git worktree add` or into one
+    # clone's directory.
+    changing: asyncio.Lock
+
+
+CLONE_TIMEOUT = timedelta(minutes=10)
+NEW_TIMEOUT = timedelta(minutes=2)
+# How long a stopped command has to exit after SIGTERM before it gets SIGKILL.
+STOP_GRACE = timedelta(seconds=5)
+
+
+async def run_bounded(description: str, command: list[str], timeout: timedelta) -> str | None:
+    """Run COMMAND, returning None when it succeeds, or why it failed, calling it DESCRIPTION, when it fails or outlasts TIMEOUT.
+
+    It runs in a process group of its own, so stopping it reaches what it
+    started as well (the git under `gh repo clone`). SIGTERM goes first, which
+    `git clone` answers by removing the partial clone, so a stopped clone does
+    not leave a directory the next page load lists. The same stop runs when the
+    request is cancelled, so nothing outlives the lock it ran under.
+    """
+    process = await asyncio.create_subprocess_exec(
+        *command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, start_new_session=True
+    )
+    try:
+        async with asyncio.timeout(timeout.total_seconds()):
+            _, stderr = await process.communicate()
+    except TimeoutError:
+        return f"{description} took longer than {timeout} and was stopped."
+    finally:
+        if process.returncode is None:
+            await stop_group(process)
+    if process.returncode != 0:
+        return stderr.decode(errors="replace").strip() or f"{description} exited {process.returncode}"
+    return None
+
+
+async def stop_group(process: asyncio.subprocess.Process) -> None:
+    """Stop PROCESS's group, gently first, and wait for PROCESS to exit."""
+    os.killpg(process.pid, signal.SIGTERM)
+    try:
+        async with asyncio.timeout(STOP_GRACE.total_seconds()):
+            await process.wait()
+    except TimeoutError:
+        os.killpg(process.pid, signal.SIGKILL)
+        await process.wait()
+
+
+@dataclass(frozen=True, slots=True)
+class Rejection:
+    """Why a request is refused, and the status that says so."""
+
+    status: HTTPStatus
+    message: str
+
+
+def same_origin(headers: Mapping[str, str]) -> bool:
+    """Whether a submission came from the page the proxy served, by its Origin; HEADERS are keyed in lowercase.
+
+    With no proxy headers there is nothing to compare against, so nothing passes.
+    """
+    expected = f"{headers.get('x-forwarded-proto', '')}://{headers.get('x-forwarded-host', '')}"
+    return headers.get("origin") == expected
+
+
+def listed_clone(sections: tuple[Section, ...], text: str) -> Path | None:
+    """The clone among SECTIONS whose path is TEXT, so a request can only name a clone the page listed."""
+    return next((clone for section in sections for clone in section.clones if str(clone) == text), None)
+
+
+def parse_opening(headers: Mapping[str, str], fields: Mapping[str, str], sections: tuple[Section, ...]) -> Opening | Rejection:
+    """What a submission of the open form asks `new` to open, or why it is refused.
+
+    The branch, and the one it stacks on, are checked by `new` itself, through git. An empty
+    `stack_on` is the select's first choice, starting from the default branch.
+    """
+    if not same_origin(headers):
+        return Rejection(HTTPStatus.FORBIDDEN, "This page only accepts submissions from itself.")
+    if (clone := listed_clone(sections, fields.get("repo", ""))) is None:
+        return Rejection(HTTPStatus.BAD_REQUEST, "That repository is not one of the clones listed.")
+    if not (branch := fields.get("branch", "").strip()):
+        return Rejection(HTTPStatus.BAD_REQUEST, "Name a branch to open.")
+    return Opening(clone=clone, branch=branch, stack_on=fields.get("stack_on", "").strip() or None)
+
+
+def parse_clone_request(headers: Mapping[str, str], fields: Mapping[str, str], sections: tuple[Section, ...]) -> Cloning | Rejection:
+    """What a submission of the clone form asks to clone and where, or why it is refused."""
+    if not same_origin(headers):
+        return Rejection(HTTPStatus.FORBIDDEN, "This page only accepts submissions from itself.")
+    return clone_target(fields.get("repository", ""), Path(fields.get("root", "")), sections)
+
+
+def form_fields(raw: bytes) -> dict[str, str]:
+    """A urlencoded form body as one value per field, the first where a field repeats."""
+    return {name: values[0] for name, values in parse_qs(raw.decode(), keep_blank_values=True).items()}
+
+
+@dataclass(frozen=True, slots=True)
+class Link:
+    """A button under a notice."""
+
+    text: str
+    href: str
+
+
+@dataclass(frozen=True, slots=True)
+class Notice:
+    """A line shown above the forms: what was done, or what went wrong, with somewhere to go next."""
+
+    text: str
+    is_error: bool
+    link: Link | None = None
+    # Where htmx asks for the notice that replaces this one, while it waits on a session to connect.
+    poll: str | None = None
+
+
+# Where Claude Code keeps a record per running session, named for its pid and
+# removed when it exits. It is Claude Code's own bookkeeping rather than an
+# interface (`claude agents --json`, the supported listing, has no Remote
+# Control id), so a release can change its shape, and the page then says to
+# find the session by name instead of linking it.
+CLAUDE_SESSIONS = Path.home() / ".claude" / "sessions"
+SESSIONS_PAGE = "https://claude.ai/code"
+# How often the page looks again for the Remote Control session it opened, and for how long.
+RECHECK_EVERY = timedelta(seconds=2)
+RECHECK_FOR = timedelta(seconds=30)
+
+
+def read_session_records(directory: Path) -> list[dict[str, object]]:
+    """The records of Claude's running sessions in DIRECTORY.
+
+    One that cannot be read is skipped: its session starting or exiting can
+    catch the file mid-write or just removed.
+    """
+    records = []
+    for path in directory.glob("*.json"):
+        try:
+            records.append(json.loads(path.read_text()))
+        except OSError, json.JSONDecodeError:
+            continue
+    return records
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteSession:
+    """A running Claude that has connected to Remote Control, and its page on claude.ai."""
+
+    name: str
+    status: str
+    cwd: Path
+    started_at: int
+    url: str
+
+
+def remote_sessions(records: Iterable[Mapping[str, object]]) -> tuple[RemoteSession, ...]:
+    """The sessions among RECORDS with a Remote Control page, newest first.
+
+    One that has not connected yet has no `bridgeSessionId`, and is left out
+    until it does. A session never named is listed by its directory's name.
+    """
+    sessions = []
+    for record in records:
+        if not (isinstance(bridge := record.get("bridgeSessionId"), str) and bridge):
+            continue
+        cwd = Path(str(record.get("cwd", "")))
+        name = record.get("name")
+        started_at = record.get("startedAt")
+        sessions.append(
+            RemoteSession(
+                name=name if isinstance(name, str) and name else cwd.name,
+                status=str(record.get("status", "")),
+                cwd=cwd,
+                started_at=started_at if isinstance(started_at, int) else 0,
+                url=f"{SESSIONS_PAGE}/{quote(bridge)}",
+            )
+        )
+    return tuple(sorted(sessions, key=lambda session: session.started_at, reverse=True))
+
+
+def remote_control_url(sessions: Iterable[RemoteSession], name: str) -> str | None:
+    """The claude.ai page of the session named NAME, once it has connected."""
+    return next((session.url for session in sessions if session.name == name), None)
+
+
+def opened_notice(name: str, url: str | None, checks: int) -> Notice:
+    """What the page says after opening NAME, having looked CHECKS times for its session, and whether to look again."""
+    if url is not None:
+        return Notice(f"Opened {name}.", is_error=False, link=Link("Open in Claude", url))
+    if checks * RECHECK_EVERY < RECHECK_FOR:
+        return Notice(
+            f"Opened {name}. Waiting for Claude to connect…",
+            is_error=False,
+            poll=f"/opened?name={quote(name)}&checks={checks + 1}",
+        )
+    return Notice(
+        f"Opened {name}, but its Remote Control session has not shown up. Look for {name} in the Claude app.",
+        is_error=True,
+        link=Link("Claude Code sessions", SESSIONS_PAGE),
+    )
+
+
+def home_relative(path: Path) -> str:
+    """PATH as `~/…` when it is under the home directory, as the page shows paths."""
+    return str("~" / path.relative_to(Path.home())) if path.is_relative_to(Path.home()) else str(path)
+
+
+# Pinned with its hash, so the CDN serving anything else fails the page's script
+# rather than running it. A new release means changing both, from the npm tarball.
+HTMX_URL = "https://cdn.jsdelivr.net/npm/htmx.org@4.0.1/dist/htmx.min.js"
+HTMX_INTEGRITY = "sha384-Qp9rdC8H7EqOoX+nR0P3RPG2Noji+qdwJlGpfzwQJsfOpp3sGwIdSP9xO3+UlEhn"
+
+# The cookie that remembers the last clone opened, since the next thing started
+# from a phone is usually in the same repository. exe.dev serves every port under
+# one hostname, and cookies do not keep ports apart, so the name says whose it is.
+REMEMBERED_COOKIE = "manage-worktrees-repo"
+REMEMBER_FOR = timedelta(days=365)
+
+PAGE_STYLE = """
+:root { --ground: #f7f7f5; --surface: #fff; --ink: #1d1d1b; --muted: #6b6b66; --line: #d9d9d4;
+  --accent: #2f5fd0; --accent-ink: #fff; --ok: #e6f2e8; --ok-ink: #1f5b2c; --bad: #fbe9e7; --bad-ink: #8a2516;
+  color-scheme: light; }
+@media (prefers-color-scheme: dark) { :root { --ground: #161615; --surface: #1f1f1d; --ink: #ecece8;
+  --muted: #9a9a94; --line: #3a3a37; --accent: #7aa2ff; --accent-ink: #10131a; --ok: #1d3323; --ok-ink: #b7e3c1;
+  --bad: #3a1f1b; --bad-ink: #f2b8ae; color-scheme: dark; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink);
+  font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 32rem; margin: 0 auto; padding: 1.5rem 1rem; }
+h1 { font-size: 1.25rem; margin: 0 0 1rem; }
+h1 small { color: var(--muted); font-weight: normal; font-size: inherit; }
+form { display: grid; gap: 1rem; background: var(--surface); border: 1px solid var(--line);
+  border-radius: 0.75rem; padding: 1rem; }
+label { display: grid; gap: 0.35rem; font-weight: 600; font-size: 0.9rem; }
+select, input, button { font: inherit; padding: 0.7rem 0.75rem; border-radius: 0.5rem;
+  border: 1px solid var(--line); background: var(--ground); color: var(--ink); width: 100%; }
+button { background: var(--accent); color: var(--accent-ink); border: none; font-weight: 600; }
+details { margin-top: 1rem; }
+summary { cursor: pointer; color: var(--muted); padding: 0.25rem 0; }
+details[open] summary { margin-bottom: 0.5rem; }
+.notice { padding: 0.75rem 1rem; border-radius: 0.5rem; margin: 0 0 1rem; overflow-wrap: anywhere;
+  background: var(--ok); color: var(--ok-ink); }
+.notice.error { background: var(--bad); color: var(--bad-ink); white-space: pre-wrap; }
+.notice a, .sessions a.button { display: block; margin-top: 0.6rem; text-align: center; text-decoration: none;
+  padding: 0.7rem 0.75rem; border-radius: 0.5rem; background: var(--accent); color: var(--accent-ink);
+  font-weight: 600; white-space: normal; }
+h2 { font-size: 1rem; margin: 1.5rem 0 0.5rem; }
+.sessions { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
+.sessions a { display: block; padding: 0.7rem 0.9rem; border-radius: 0.5rem; background: var(--surface);
+  border: 1px solid var(--line); color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
+.sessions small { display: block; color: var(--muted); }
+.empty { color: var(--muted); }
+.choices { display: contents; }
+"""
+
+# Off for every field naming a repository or a branch, which a phone would otherwise capitalize and correct.
+VERBATIM = {"autocomplete": "off", "autocapitalize": "off", "autocorrect": "off", "spellcheck": "false"}
+
+
+def notice_element(notice: Notice) -> Element:
+    """NOTICE as a paragraph, with its link as a button under the text, asking htmx to replace it while it polls."""
+    polling = (
+        {}
+        if notice.poll is None
+        else {"hx-get": notice.poll, "hx-trigger": f"load delay:{int(RECHECK_EVERY.total_seconds())}s", "hx-swap": "outerHTML"}
+    )
+    return p(
+        cls=("notice", "error" if notice.is_error else None),
+        attrs={"role": "status", **polling},
+        children=[notice.text, None if notice.link is None else a(attrs={"href": notice.link.href}, children=notice.link.text)],
+    )
+
+
+def branch_choices_element(branches: Branches | None, stack_on: str | None) -> Element:
+    """The branch field's suggestions and the worktree branches a new one can stack on, which htmx replaces together when the repository changes.
+
+    The field for the branch's own name stays outside, so the swap never takes what was typed. A clone with no
+    worktrees has nothing to stack on, and shows no field for it.
+    """
+    names = () if branches is None else branches.names
+    parents = () if branches is None else branches.worktrees
+    stacking = label(
+        children=[
+            "Stack a new branch on",
+            select(
+                attrs={"name": "stack_on"},
+                children=[
+                    option(attrs={"value": ""}, children="nothing: start from the default branch"),
+                    *(option(attrs={"value": parent, "selected": parent == stack_on}, children=parent) for parent in parents),
+                ],
+            ),
+        ]
+    )
+    return div(
+        attrs={"id": "branch-choices"},
+        cls="choices",
+        children=[
+            datalist(attrs={"id": "branches"}, children=[option(attrs={"value": name}) for name in names]),
+            stacking if parents else None,
+        ],
+    )
+
+
+def sessions_element(sessions: tuple[RemoteSession, ...]) -> Element:
+    """Each running Remote Control session as a link to its claude.ai page, with its status and directory under it."""
+    if not sessions:
+        return p(cls="empty", children="No Claude session on this box is connected to Remote Control.")
+    return ul(
+        cls="sessions",
+        children=[
+            li(
+                children=a(
+                    attrs={"href": session.url},
+                    children=[session.name, small(children=f"{session.status} · {home_relative(session.cwd)}")],
+                )
+            )
+            for session in sessions
+        ],
+    )
+
+
+def page_element(
+    *,
+    box_name: str,
+    sections: tuple[Section, ...],
+    selected: Path | None,
+    branches: Branches | None,
+    notice: Notice | None,
+    sessions: tuple[RemoteSession, ...],
+    filled: Mapping[str, str],
+) -> Node:
+    """The page: NOTICE, the form opening a branch of SELECTED or another clone, the form cloning one, and the running SESSIONS.
+
+    FILLED holds what was submitted when a submission is refused, so the form
+    comes back as it was sent, and the clone form opens when it was the one sent.
+    """
+    clones = [
+        optgroup(
+            attrs={"label": section.title},
+            children=[
+                option(attrs={"value": str(clone), "selected": clone == selected}, children=clone.name)
+                for clone in section.clones
+            ],
+        )
+        for section in sections
+        if section.clones
+    ]
+    roots = [
+        option(attrs={"value": str(section.root), "selected": str(section.root) == filled.get("root")}, children=section.title)
+        for section in sections
+    ]
+    open_form = form(
+        attrs={"method": "post", "action": "/open"},
+        children=[
+            label(
+                children=[
+                    "Repository",
+                    select(
+                        attrs={"name": "repo", "hx-get": "/branches", "hx-include": "this", "hx-target": "#branch-choices", "hx-swap": "outerHTML"},
+                        children=clones,
+                    ),
+                ]
+            ),
+            label(
+                children=[
+                    "Branch",
+                    input_(
+                        attrs={"name": "branch", "list": "branches", "required": True, "enterkeyhint": "go", "value": filled.get("branch"), **VERBATIM}
+                    ),
+                ]
+            ),
+            branch_choices_element(branches, filled.get("stack_on")),
+            button(children="Open with Claude"),
+        ],
+    )
+    clone_form = details(
+        attrs={"open": "repository" in filled},
+        children=[
+            summary(children="Clone a repository"),
+            form(
+                attrs={"method": "post", "action": "/clone"},
+                children=[
+                    label(
+                        children=[
+                            "Repository",
+                            input_(
+                                attrs={
+                                    "name": "repository",
+                                    "required": True,
+                                    "placeholder": "OWNER/REPO or a github.com URL",
+                                    "value": filled.get("repository"),
+                                    **VERBATIM,
+                                }
+                            ),
+                        ]
+                    ),
+                    label(children=["Into", select(attrs={"name": "root"}, children=roots)]),
+                    button(children="Clone"),
+                ],
+            ),
+        ],
+    )
+    return [
+        DOCTYPE,
+        html(
+            attrs={"lang": "en"},
+            children=[
+                head(
+                    children=[
+                        meta(attrs={"charset": "utf-8"}),
+                        meta(attrs={"name": "viewport", "content": "width=device-width, initial-scale=1"}),
+                        title(children=f"worktrees · {box_name}"),
+                        style(children=Markup(PAGE_STYLE)),
+                        script(attrs={"src": HTMX_URL, "integrity": HTMX_INTEGRITY, "crossorigin": "anonymous"}),
+                    ]
+                ),
+                body(
+                    children=main(
+                        children=[
+                            h1(children=["Open a worktree ", small(children=f"on {box_name}")]),
+                            None if notice is None else notice_element(notice),
+                            open_form,
+                            clone_form,
+                            h2(children="Remote Control sessions"),
+                            sessions_element(sessions),
+                        ]
+                    )
+                ),
+            ],
+        ),
+    ]
+
+
+def html_response(status: int, node: Node) -> Response:
+    """NODE rendered as the response, never cached, since every page reflects the box as it is now."""
+    return Response.from_content(status, html_content(render(node)), headers=((b"cache-control", b"no-store"),))
+
+
+def redirect(location: str, *headers: tuple[bytes, bytes]) -> Response:
+    """A See Other to LOCATION, so reloading the page a submission led to does not submit it again."""
+    return Response(status=HTTPStatus.SEE_OTHER, headers=((b"location", location.encode()), *headers))
+
+
+def remember(clone: Path) -> tuple[bytes, bytes]:
+    """The Set-Cookie header that has the next page load select CLONE."""
+    return (
+        b"set-cookie",
+        f"{REMEMBERED_COOKIE}={quote(str(clone), safe='')}; Path=/; Max-Age={int(REMEMBER_FOR.total_seconds())}; "
+        "SameSite=Lax; HttpOnly; Secure".encode(),
+    )
+
+
+def remembered_clone(cookie_headers: tuple[bytes, ...]) -> str:
+    """The clone the cookie `remember` set names, or nothing."""
+    jar = SimpleCookie()
+    for header in cookie_headers:
+        jar.load(header.decode(errors="replace"))
+    return unquote(morsel.value) if (morsel := jar.get(REMEMBERED_COOKIE)) is not None else ""
+
+
+def lowercase_headers(scope: HttpScope) -> dict[str, str]:
+    """SCOPE's headers keyed in lowercase, as `same_origin` reads them."""
+    return {name.decode().lower(): value.decode(errors="replace") for name, value in scope.headers}
+
+
+async def page_response(
+    box: Box,
+    status: int,
+    *,
+    sections: tuple[Section, ...],
+    sessions: tuple[RemoteSession, ...],
+    notice: Notice | None,
+    filled: Mapping[str, str],
+) -> Response:
+    """The page, with FILLED's repo selected, or the first clone listed, and that clone's branches suggested."""
+    selected = listed_clone(sections, filled.get("repo", "")) or next(
+        (clone for section in sections for clone in section.clones), None
+    )
+    branches = None if selected is None else await asyncio.to_thread(box.read_branches, selected)
+    return html_response(
+        status,
+        page_element(
+            box_name=box.name,
+            sections=sections,
+            selected=selected,
+            branches=branches,
+            notice=notice,
+            sessions=sessions,
+            filled=filled,
+        ),
+    )
+
+
+async def refused(box: Box, status: int, message: str, sections: tuple[Section, ...], filled: Mapping[str, str]) -> Response:
+    """The page again under MESSAGE as an error, with the refused submission's fields as they were sent."""
+    sessions = await asyncio.to_thread(box.read_sessions)
+    return await page_response(
+        box, status, sections=sections, sessions=sessions, notice=Notice(message, is_error=True), filled=filled
+    )
+
+
+TEXT_SCHEMA: Mapping[str, object] = {"type": "string"}
+opened_query = query_param("opened", optional(str), schema=TEXT_SCHEMA)
+cloned_query = query_param("cloned", optional(str), schema=TEXT_SCHEMA)
+name_query = query_param("name", once(str), schema=TEXT_SCHEMA, required=True)
+# A count the page itself wrote; one that is not a count starts again from none.
+checks_query = query_param("checks", optional(lambda text: int(text) if text.isdigit() else 0), schema={"type": "integer"})
+repo_query = query_param("repo", optional(str), schema=TEXT_SCHEMA)
+cookie_headers = header_param("cookie", lambda values: values, schema=TEXT_SCHEMA)
+form_body = body_extractor(form_fields, schema={"type": "object"}, media_type="application/x-www-form-urlencoded")
+
+
+@get("/", opened_query, cloned_query, cookie_headers)
+async def show_page(box: Box, opened: str | None, cloned: str | None, cookies: tuple[bytes, ...]) -> Response:
+    """The page, under what was just opened or cloned when a submission led here."""
+    sections, sessions = await asyncio.gather(asyncio.to_thread(box.read_sections), asyncio.to_thread(box.read_sessions))
+    notice = None
+    if opened:
+        notice = opened_notice(opened, remote_control_url(sessions, opened), 0)
+    elif cloned and (clone := listed_clone(sections, cloned)) is not None:
+        notice = Notice(f"Cloned {home_relative(clone)}. Name a branch to open in it.", is_error=False)
+    return await page_response(
+        box, HTTPStatus.OK, sections=sections, sessions=sessions, notice=notice, filled={"repo": cloned or remembered_clone(cookies)}
+    )
+
+
+@get("/opened", name_query, checks_query)
+async def show_opened(box: Box, name: str, checks: int | None) -> Response:
+    """The notice for NAME after one more look for its session, which htmx swaps in over the last one."""
+    sessions = await asyncio.to_thread(box.read_sessions)
+    return html_response(HTTPStatus.OK, notice_element(opened_notice(name, remote_control_url(sessions, name), checks or 0)))
+
+
+@get("/branches", repo_query)
+async def show_branches(box: Box, repo: str | None) -> Response:
+    """REPO's branch suggestions and branches to stack on, which htmx swaps in when the repository changes; none for a clone not listed."""
+    sections = await asyncio.to_thread(box.read_sections)
+    clone = listed_clone(sections, repo or "")
+    branches = None if clone is None else await asyncio.to_thread(box.read_branches, clone)
+    return html_response(HTTPStatus.OK, branch_choices_element(branches, None))
+
+
+@post("/open", http_scope(), form_body)
+async def open_worktree(box: Box, scope: HttpScope, fields: dict[str, str]) -> Response:
+    """Run `new` with Claude as the tab's command, then go to the page that waits for it to connect."""
+    async with box.changing:
+        sections = await asyncio.to_thread(box.read_sections)
+        match parse_opening(lowercase_headers(scope), fields, sections):
+            case Rejection(status=status, message=message):
+                return await refused(box, status, message, sections, fields)
+            case Opening(clone=clone, branch=branch) as opening:
+                if error := await box.run("manage-worktrees new", opening_command(opening), NEW_TIMEOUT):
+                    return await refused(box, HTTPStatus.INTERNAL_SERVER_ERROR, error, sections, fields)
+                return redirect(f"/?opened={quote(tab_name(clone, branch))}", remember(clone))
+            case _ as unreachable:
+                assert_never(unreachable)
+
+
+@post("/clone", http_scope(), form_body)
+async def clone_repository(box: Box, scope: HttpScope, fields: dict[str, str]) -> Response:
+    """Clone a repository with `gh repo clone`, then go to the page with the new clone selected."""
+    async with box.changing:
+        sections = await asyncio.to_thread(box.read_sections)
+        match parse_clone_request(lowercase_headers(scope), fields, sections):
+            case Rejection(status=status, message=message):
+                return await refused(box, status, message, sections, fields)
+            case Cloning() as cloning:
+                if error := await box.run("gh repo clone", clone_command(cloning), CLONE_TIMEOUT):
+                    return await refused(box, HTTPStatus.INTERNAL_SERVER_ERROR, error, sections, fields)
+                return redirect(f"/?cloned={quote(str(cloning.path), safe='')}")
+            case _ as unreachable:
+                assert_never(unreachable)
+
+
+def opening_command(opening: Opening) -> list[str]:
+    """The `new` that opens OPENING in a tab running Claude, named for the tab, without taking focus."""
+    name = tab_name(opening.clone, opening.branch)
+    # The name goes to both flags: `--name` is what the prompt box and
+    # /resume show, and `--remote-control` is what the Claude app lists.
+    claude = shlex.join(["claude", "--name", name, "--remote-control", name])
+    stacking = [] if opening.stack_on is None else ["--stack-on", opening.stack_on]
+    # The script's own interpreter already has its dependencies, so this skips uv entirely.
+    return [
+        sys.executable, str(Path(__file__).resolve()), "new", "--command", claude, "--no-focus", *stacking,
+        "--", str(opening.clone), opening.branch,
+    ]
+
+
+async def not_found(box: Box, scope: HttpScope) -> Response:
+    """Anything but the page and what it asks for."""
+    return Response.from_content(HTTPStatus.NOT_FOUND, html_content(render(p(children=f"Nothing at {scope.path}."))))
+
+
+async def recover(error: Exception) -> Response | None:
+    """A request whose query the page could not have written is the client's error, not the server's."""
+    match error:
+        case ExtractionError():
+            return Response.from_content(HTTPStatus.BAD_REQUEST, html_content(render(p(children=str(error)))))
+        case _:
+            return None
+
+
+def web_app(box: Box) -> ASGIApp:
+    """The page as an ASGI app acting on BOX."""
+
+    @asynccontextmanager
+    async def lifespan() -> AsyncIterator[Box]:
+        yield box
+
+    router = Router(
+        routes=(show_page, show_opened, show_branches, open_worktree, clone_repository),
+        fallback=handle(http_scope(), fn=not_found),
+        middleware=catching(recover),
+    )
+    return make_asgi_app(lifespan, http=router.dispatch)
 
 
 def _selftest() -> int:
     import tempfile
-    from functools import reduce
-
     from counterweight.autopilot import typed
+    from counterweight.controls import Screenshot
+    from counterweight.paint import Frame
+    from without_asgi import form_content
+    from without_http import request
+    from without_http.testing import asgi_client
 
     projects, work = Path("/p"), Path("/w")
     sections = (
-        Section(title="~/projects", clones=(projects / "dotfiles", projects / "ray")),
-        Section(title="~/work", clones=(work / "service",)),
+        Section(root=projects, clones=(projects / "dotfiles", projects / "ray")),
+        Section(root=work, clones=(work / "service",)),
     )
-    branches = {projects / "dotfiles": ("fix-tabs", "wt"), projects / "ray": (), work / "service": ("Feature",)}
+    branches = {
+        projects / "dotfiles": Branches(in_clone="master", worktrees=("fix-tabs", "wt"), without_worktree=("spike",)),
+        projects / "ray": Branches(in_clone=None, worktrees=(), without_worktree=()),
+        work / "service": Branches(in_clone=None, worktrees=("Feature",), without_worktree=()),
+    }
     porcelain = (
         "worktree /p/dotfiles\nHEAD 1\nbranch refs/heads/master\n\n"
         "worktree /p/dotfiles.worktrees/feat/x\nHEAD 2\nbranch refs/heads/feat/x\n\n"
@@ -659,56 +1814,173 @@ def _selftest() -> int:
     enter = KeyPressed(key=Key.Enter)
     escape = KeyPressed(key=Key.Escape)
     down = KeyPressed(key=Key.Down)
-    backspace = KeyPressed(key=Key.Backspace)
 
-    def stepped(*events: InputEvent) -> Picking:
-        start: Picking = ChoosingClone(search=EMPTY_SEARCH)
-        return reduce(lambda picking, event: step(picking, event, sections, branches), events, start)
+    def stepped(*inputs: InputEvent | str) -> Picking:
+        """The picker after each input, a string standing for the query typed onto."""
+        picking: Picking = ChoosingClone(search=EMPTY_SEARCH)
+        for given in inputs:
+            if isinstance(picking, Finished):
+                break
+            if isinstance(given, str):
+                picking = queried(picking, lambda query: query + given)
+            else:
+                picking = step(picking, given, sections, branches) or picking
+        return picking
 
-    def opened(clone: Path, branch: str) -> Finished:
-        return Finished(opening=Opening(clone=clone, branch=branch))
+    def opened(clone: Path, branch: str, stack_on: str | None = None) -> Finished:
+        return Finished(chosen=Opening(clone=clone, branch=branch, stack_on=stack_on))
 
     cases: list[tuple[str, bool]] = [
         ("discovery keeps only directories whose .git is a directory", discovered == (root / "clone", root / "other")),
         ("a missing root has no clones", discover_clones(Path("/nonexistent-wt-root")) == ()),
         (
             "only worktrees at <repo>.worktrees/<branch> are listed, nested branches included",
-            parse_worktree_branches(porcelain, projects / "dotfiles") == ("feat/x",),
+            parse_branches(porcelain, "", projects / "dotfiles").worktrees == ("feat/x",),
+        ),
+        (
+            "branches checked out anywhere are not offered for a worktree, and the rest keep git's order",
+            parse_branches(porcelain, "zeta\nmaster\nfeat/x\ny\nalpha\n", projects / "dotfiles").without_worktree
+            == ("zeta", "alpha"),
+        ),
+        ("the clone's own branch is read from its record", parse_branches(porcelain, "", projects / "dotfiles").in_clone == "master"),
+        (
+            "a detached clone has no branch of its own to open",
+            parse_branches("worktree /p/dotfiles\nHEAD 1\ndetached\n", "master\n", projects / "dotfiles")
+            == Branches(in_clone=None, worktrees=(), without_worktree=("master",)),
+        ),
+        ("the clone's own branch opens in the clone", checkout_path(projects / "dotfiles", "master", "master") == projects / "dotfiles"),
+        (
+            "any other branch opens in its worktree",
+            checkout_path(projects / "dotfiles", "feat/x", "master") == projects / "dotfiles.worktrees" / "feat/x",
+        ),
+        (
+            "a detached clone opens every branch in a worktree",
+            checkout_path(projects / "dotfiles", "master", None) == projects / "dotfiles.worktrees" / "master",
+        ),
+        (
+            "the clone's own branch is listed first, marked, under no heading",
+            branch_rows(Branches("main", ("wt",), ()), "")
+            == (Option("◆ main (the clone, no worktree)", "main"), Heading("worktrees"), Option("wt", "wt")),
+        ),
+        (
+            "a query naming the clone's own branch exactly is not offered as new",
+            branch_rows(Branches("main", (), ()), "main") == (Option("◆ main (the clone, no worktree)", "main"),),
+        ),
+        (
+            "a query the clone's own branch does not contain hides it",
+            branch_rows(Branches("main", (), ("old",)), "old") == (Heading("branches"), Option("old", "old")),
         ),
         (
             "a heading appears only over a section with matches",
-            clone_rows(sections, "SERV") == (Heading("~/work"), Option("service", work / "service")),
+            clone_rows(sections, "SERV") == (Heading("~/w"), Option("service", work / "service")),
         ),
         ("an empty query lists every section", len(clone_rows(sections, "")) == 5),
-        ("an empty query lists every worktree and no new branch", branch_rows(("wt",), "") == (Option("wt", "wt"),)),
-        ("a blank query offers no new branch", branch_rows((), "  ") == ()),
         (
-            "a query naming no worktree is offered as a new branch, after the matches",
-            branch_rows(("fix-tabs", "wt"), "fix") == (Option("fix-tabs", "fix-tabs"), Option("+ new branch fix", "fix")),
+            "an empty query lists every worktree and branch, each under its heading, and no new branch",
+            branch_rows(Branches(None, ("wt",), ("old",)), "")
+            == (Heading("worktrees"), Option("wt", "wt"), Heading("branches"), Option("old", "old")),
         ),
-        ("a query naming a worktree exactly is not offered as new", branch_rows(("wt",), "wt") == (Option("wt", "wt"),)),
-        ("Enter twice opens the first clone's first worktree", stepped(enter, enter) == opened(projects / "dotfiles", "fix-tabs")),
+        ("a blank query offers no new branch", branch_rows(Branches(None, (), ()), "  ") == ()),
+        (
+            "a query naming no branch is offered as a new branch, after the matches",
+            branch_rows(Branches(None, ("fix-tabs", "wt"), ("fixup",)), "fix")
+            == (
+                Heading("worktrees"),
+                Option("fix-tabs", "fix-tabs"),
+                Heading("branches"),
+                Option("fixup", "fixup"),
+                Option("+ new branch fix", "fix"),
+                Heading("or stack it on"),
+                Option("+ fix on fix-tabs", Stacked("fix", "fix-tabs")),
+                Option("+ fix on wt", Stacked("fix", "wt")),
+            ),
+        ),
+        (
+            "a clone with no worktrees offers a new branch with nothing to stack it on",
+            branch_rows(Branches("main", (), ("old",)), "new") == (Option("+ new branch new", "new"),),
+        ),
+        (
+            "Enter on a new name starts it from the default branch",
+            stepped(enter, "new", enter) == opened(projects / "dotfiles", "new"),
+        ),
+        (
+            "Down from a new name stacks it on a worktree's branch",
+            stepped(enter, "new", down, down, enter) == opened(projects / "dotfiles", "new", "wt"),
+        ),
+        (
+            "a query naming a worktree exactly is not offered as new",
+            branch_rows(Branches(None, ("wt",), ()), "wt") == (Heading("worktrees"), Option("wt", "wt")),
+        ),
+        (
+            "a query naming a branch exactly is not offered as new",
+            branch_rows(Branches(None, (), ("old",)), "old") == (Heading("branches"), Option("old", "old")),
+        ),
+        (
+            "Down past the worktrees skips the heading onto a branch",
+            stepped(enter, down, down, down, enter) == opened(projects / "dotfiles", "spike"),
+        ),
+        ("Enter twice opens the first clone's own branch", stepped(enter, enter) == opened(projects / "dotfiles", "master")),
+        ("Down from the clone's own branch skips the heading onto a worktree", stepped(enter, down, enter) == opened(projects / "dotfiles", "fix-tabs")),
         ("Down skips the heading between sections", stepped(down, down, enter, enter) == opened(work / "service", "Feature")),
         ("Up from the first clone wraps to the last", stepped(KeyPressed(key=Key.Up), enter, enter) == opened(work / "service", "Feature")),
         (
             "typing a new name opens it as a new branch",
-            stepped(*typed("ray"), enter, *typed("spike"), enter) == opened(projects / "ray", "spike"),
+            stepped("ray", enter, "spike", enter) == opened(projects / "ray", "spike"),
         ),
         (
             "keys typed ahead of a step land in it, as if each had been seen",
-            stepped(*typed("serv"), enter, *typed("fea"), enter) == opened(work / "service", "Feature"),
+            stepped("serv", enter, "fea", enter) == opened(work / "service", "Feature"),
         ),
         (
             "Escape from the branches goes back to the clones, query kept",
-            stepped(*typed("serv"), enter, escape, KeyPressed(key="i"), enter, enter) == opened(work / "service", "Feature"),
+            stepped("serv", enter, escape, "i", enter, enter) == opened(work / "service", "Feature"),
         ),
-        ("Escape from the clones leaves", stepped(escape) == Finished(opening=None)),
-        ("Ctrl+C leaves from the branches", stepped(enter, KeyPressed(key=Key.ControlC)) == Finished(opening=None)),
-        ("keys after finishing change nothing", stepped(escape, enter, enter) == Finished(opening=None)),
-        ("Backspace deletes the last character", stepped(*typed("rayx"), backspace, enter, *typed("b"), enter) == opened(projects / "ray", "b")),
-        ("Ctrl+U clears the query", stepped(*typed("zz"), KeyPressed(key=Key.ControlU), enter, enter) == opened(projects / "dotfiles", "fix-tabs")),
-        ("a paste adds its printable text", stepped(Pasted(text="ray\n"), enter, Pasted(text="a-b"), enter) == opened(projects / "ray", "a-b")),
-        ("Enter with nothing matched stays put", stepped(*typed("zz"), enter) == ChoosingClone(search=Search("zz", 0))),
+        ("Escape from the clones leaves", stepped(escape) == Finished(chosen=None)),
+        ("Ctrl+C leaves from the branches", stepped(enter, KeyPressed(key=Key.ControlC)) == Finished(chosen=None)),
+        ("keys after finishing change nothing", stepped(escape, enter, enter) == Finished(chosen=None)),
+        ("Enter with nothing matched is left to the field", step(ChoosingClone(search=Search("zz", Highlight())), enter, sections, branches) is None),
+    ]
+
+    fresh = Repository(owner="octo-org", name="new.repo_2")
+    cases += [
+        ("OWNER/REPO names a repository", parse_repository(" octo-org/new.repo_2 ") == fresh),
+        ("an HTTPS URL names its repository", parse_repository("https://github.com/octo-org/new.repo_2.git") == fresh),
+        ("an SSH URL names its repository", parse_repository("git@github.com:octo-org/new.repo_2.git") == fresh),
+        ("a URL past the repository names it", parse_repository("https://github.com/octo-org/new.repo_2/tree/main") == fresh),
+        ("a name without an owner names no repository", parse_repository("new.repo_2") is None),
+        ("another host's URL names no repository", parse_repository("https://gitlab.com/octo-org/new.repo_2") is None),
+        ("a repository of .. names none", parse_repository("octo-org/..") is None),
+        ("an owner with a leading hyphen, which gh would read as a flag, names none", parse_repository("-u/new.repo_2") is None),
+        ("a URL with a fragment names its repository", parse_repository("https://github.com/octo-org/new.repo_2#readme") == fresh),
+        ("a URL with a query names its repository", parse_repository("https://www.github.com/octo-org/new.repo_2?tab=x") == fresh),
+        (
+            "a clone goes under the first root without a clone of that name",
+            clone_target("someone/ray", None, sections) == Cloning(Repository("someone", "ray"), work),
+        ),
+        ("a clone goes under the root asked for", clone_target(" octo-org/new.repo_2 ", work, sections) == Cloning(fresh, work)),
+        (
+            "a clone under every root's clone of that name is refused",
+            clone_target("someone/ray", None, (sections[0], Section(root=work, clones=(work / "ray",))))
+            == Rejection(HTTPStatus.CONFLICT, "Every root already has a clone named ray."),
+        ),
+        (
+            "a clone onto one already there is refused",
+            clone_target("someone/ray", projects, sections) == Rejection(HTTPStatus.CONFLICT, "~/p already has a clone named ray."),
+        ),
+        (
+            "a clone under a root not listed is refused",
+            clone_target("o/r", Path("/tmp"), sections) == Rejection(HTTPStatus.BAD_REQUEST, "Clone under one of ~/p, ~/w, not /tmp."),
+        ),
+        (
+            "a clone naming no repository is refused",
+            clone_target("ray", None, sections)
+            == Rejection(HTTPStatus.BAD_REQUEST, "Name the repository to clone as OWNER/REPO, or paste its github.com URL."),
+        ),
+        ("a clone lands under its root by the repository's name", Cloning(fresh, work).path == work / "new.repo_2"),
+        (
+            "gh is told where the options end, so no repository reads as a flag",
+            clone_command(Cloning(fresh, work)) == ["gh", "repo", "clone", "--", "octo-org/new.repo_2", "/w/new.repo_2"],
+        ),
     ]
 
     tabs = [
@@ -729,17 +2001,251 @@ def _selftest() -> int:
         ("a tab already closed is skipped", closing_order(tabs, ["dotfiles:b", "dotfiles:gone"]) == [9]),
     ]
 
-    def picked(*steps: object) -> Opening | None:
+    origin = {
+        "origin": "https://box.exe.xyz:3002",
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "box.exe.xyz:3002",
+    }
+    form_sections = (Section(root=projects, clones=(projects / "dotfiles", projects / "ray")), Section(root=work, clones=()))
+    page = render(
+        page_element(
+            box_name="box",
+            sections=(Section(root=projects, clones=(projects / "a<b",)),),
+            selected=projects / "a<b",
+            branches=Branches(in_clone=None, worktrees=("x</datalist>",), without_worktree=()),
+            notice=Notice("<oops>", is_error=True),
+            sessions=(),
+            filled={},
+        )
+    )
+    records = [
+        {"name": "dotfiles:old", "cwd": "/w/a", "status": "idle", "startedAt": 1, "bridgeSessionId": "session_old"},
+        {"name": "dotfiles:new", "cwd": "/w/b", "status": "busy", "startedAt": 2, "bridgeSessionId": "session_new"},
+        {"name": "dotfiles:starting", "cwd": "/w/c", "status": "idle", "startedAt": 3},
+        {"cwd": "/w/unnamed", "status": "idle", "startedAt": 0, "bridgeSessionId": "session_bare"},
+    ]
+    sessions = remote_sessions(records)
+    cases += [
+        (
+            "only connected sessions are listed, newest first, an unnamed one by its directory",
+            [session.name for session in sessions] == ["dotfiles:new", "dotfiles:old", "unnamed"],
+        ),
+        ("a session links to its claude.ai page", remote_control_url(sessions, "dotfiles:old") == "https://claude.ai/code/session_old"),
+        ("a session not yet connected has no link", remote_control_url(sessions, "dotfiles:starting") is None),
+        (
+            "a connected session's notice links to it and stops polling",
+            opened_notice("r:b", "https://claude.ai/code/s", 3)
+            == Notice("Opened r:b.", is_error=False, link=Link("Open in Claude", "https://claude.ai/code/s")),
+        ),
+        ("while waiting, the notice polls with one more check counted", opened_notice("r:b", None, 4).poll == "/opened?name=r%3Ab&checks=5"),
+        (
+            "after waiting long enough, the notice stops polling and says so",
+            (lambda notice: notice.is_error and notice.poll is None)(opened_notice("r:b", None, 15)),
+        ),
+    ]
+    clients_header = "CLIENT_ID ZELLIJ_PANE_ID RUNNING_COMMAND\n"
+    cases += [
+        ("a client listing with only its header counts nobody attached", attached_client_count(clients_header) == 0),
+        (
+            "a client listing counts each client's row",
+            attached_client_count(clients_header + "1 terminal_0 claude\n3 terminal_7 bash\n") == 2,
+        ),
+        ("an empty client listing is no answer rather than nobody attached", attached_client_count("") is None),
+    ]
+    cases += [
+        (
+            "a tab with no command opens a shell and takes focus",
+            new_tab_command("r:b", Path("/w"), command=None, focus=True)
+            == ["zellij", "action", "new-tab", "--name", "r:b", "--layout", "default", "--cwd", "/w"],
+        ),
+        (
+            "a tab's command runs whole through bash, without taking focus",
+            new_tab_command("r:b", Path("/w"), command="claude --name 'r:b'", focus=False)[-5:]
+            == ["--no-focus", "--", "bash", "-c", "claude --name 'r:b'"],
+        ),
+        (
+            "a submission from the page opens the clone and branch it names",
+            parse_opening(origin, {"repo": "/p/ray", "branch": " feat/x "}, form_sections)
+            == Opening(projects / "ray", "feat/x", stack_on=None),
+        ),
+        (
+            "a submission choosing nothing to stack on starts from the default branch",
+            parse_opening(origin, {"repo": "/p/ray", "branch": "x", "stack_on": ""}, form_sections) == Opening(projects / "ray", "x", None),
+        ),
+        (
+            "a submission stacking on a branch names it",
+            parse_opening(origin, {"repo": "/p/ray", "branch": "x", "stack_on": "wt"}, form_sections) == Opening(projects / "ray", "x", "wt"),
+        ),
+        (
+            "an opening stacked on a branch passes it to new",
+            opening_command(Opening(projects / "ray", "x", "wt"))[-5:] == ["--stack-on", "wt", "--", "/p/ray", "x"],
+        ),
+        ("an opening stacked on nothing passes no --stack-on", "--stack-on" not in opening_command(Opening(projects / "ray", "x", None))),
+        (
+            "a submission from another origin is refused",
+            parse_opening({**origin, "origin": "https://evil.exe.xyz"}, {"repo": "/p/ray", "branch": "x"}, form_sections)
+            == Rejection(HTTPStatus.FORBIDDEN, "This page only accepts submissions from itself."),
+        ),
+        (
+            "a submission with no Origin is refused even with no proxy headers to compare",
+            isinstance(parse_opening({}, {"repo": "/p/ray", "branch": "x"}, form_sections), Rejection),
+        ),
+        (
+            "a repo the page did not list is refused",
+            parse_opening(origin, {"repo": "/etc", "branch": "x"}, form_sections)
+            == Rejection(HTTPStatus.BAD_REQUEST, "That repository is not one of the clones listed."),
+        ),
+        (
+            "a blank branch is refused",
+            parse_opening(origin, {"repo": "/p/ray", "branch": "  "}, form_sections)
+            == Rejection(HTTPStatus.BAD_REQUEST, "Name a branch to open."),
+        ),
+        (
+            "a clone submission names the repository and the root",
+            parse_clone_request(origin, {"repository": " https://github.com/octo-org/new.repo_2 ", "root": "/w"}, form_sections)
+            == Cloning(fresh, work),
+        ),
+        (
+            "a clone submission from another origin is refused",
+            parse_clone_request({}, {"repository": "o/r", "root": "/w"}, form_sections)
+            == Rejection(HTTPStatus.FORBIDDEN, "This page only accepts submissions from itself."),
+        ),
+        ("a repeated form field keeps its first value", form_fields(b"a=1&a=2&b=&c=x+y") == {"a": "1", "b": "", "c": "x y"}),
+        ("the page escapes clone names and notices", "a&lt;b" in page and "&lt;oops&gt;" in page and "<oops>" not in page),
+        ("a branch name cannot close the suggestions early", "x</datalist>" not in page and "x&lt;/datalist&gt;" in page),
+        ("the remembered clone round-trips through its cookie", remembered_clone((remember(projects / "a b")[1].split(b";")[0],)) == "/p/a b"),
+        ("no cookie remembers no clone", remembered_clone(()) == ""),
+    ]
+
+    async def web_cases() -> list[tuple[str, bool]]:
+        """Drive the page in memory, with no socket, against a box whose reads are the fixtures above and whose commands are recorded."""
+        ran: list[list[str]] = []
+        failing: list[str] = []
+
+        async def recording_run(description: str, command: list[str], timeout: timedelta) -> str | None:
+            ran.append(command)
+            return failing[0] if failing else None
+
+        box = Box(
+            name="box",
+            read_sections=lambda: form_sections,
+            read_branches=lambda clone: branches.get(clone, Branches(in_clone=None, worktrees=(), without_worktree=())),
+            read_sessions=lambda: sessions,
+            run=recording_run,
+            changing=asyncio.Lock(),
+        )
+        from_page = tuple((name.encode(), value.encode()) for name, value in origin.items())
+
+        async def exchange(
+            method: str, target: str, fields: Mapping[str, str] | None = None, headers: tuple[tuple[bytes, bytes], ...] = from_page
+        ) -> tuple[int, Mapping[bytes, bytes], str]:
+            async with asgi_client(web_app(box)) as client:
+                async with request(
+                    client, method, f"http://box{target}", headers=headers, body=b"" if fields is None else form_content(fields)
+                ) as (head, content):
+                    return head.status, dict(head.headers), (await content.read()).decode()
+
+        home = await exchange("GET", "/")
+        remembered = await exchange("GET", "/", headers=((b"cookie", remember(projects / "ray")[1].split(b";")[0]),))
+        suggestions = await exchange("GET", "/branches?repo=%2Fp%2Fdotfiles")
+        polled = await exchange("GET", "/opened?name=dotfiles%3Anew&checks=1")
+        waiting = await exchange("GET", "/opened?name=r%3Ab&checks=1")
+        unnamed = await exchange("GET", "/opened")
+        missing = await exchange("GET", "/elsewhere")
+        opened = await exchange("POST", "/open", {"repo": "/p/ray", "branch": "feat/x"})
+        opened_ran = list(ran)
+        forged = await exchange("POST", "/open", {"repo": "/p/ray", "branch": "x"}, headers=((b"origin", b"https://evil.example"),))
+        blank = await exchange("POST", "/open", {"repo": "/p/ray", "branch": " "})
+        stacked = await exchange("POST", "/open", {"repo": "/p/dotfiles", "branch": "x", "stack_on": "wt"})
+        stacked_ran = ran[-1]
+        stacked_blank = await exchange("POST", "/open", {"repo": "/p/dotfiles", "branch": " ", "stack_on": "wt"})
+        cloned = await exchange("POST", "/clone", {"repository": "octo-org/new.repo_2", "root": "/w"})
+        taken = await exchange("POST", "/clone", {"repository": "someone/ray", "root": "/p"})
+        failing.append("fatal: could not read from remote")
+        broken = await exchange("POST", "/clone", {"repository": "o/r", "root": "/w"})
+        return [
+            ("the page lists the clones, the first selected", home[0] == 200 and '<option value="/p/dotfiles" selected>' in home[2]),
+            ("the page suggests the selected clone's branches", '<option value="fix-tabs">' in home[2]),
+            ("the page loads htmx pinned to its hash", f'integrity="{HTMX_INTEGRITY}"' in home[2]),
+            ("the page selects the clone its cookie remembers", '<option value="/p/ray" selected>' in remembered[2]),
+            (
+                "a repository's suggestions come back alone, the clone's own branch first, for htmx to swap in",
+                suggestions[2].startswith(
+                    '<div class="choices" id="branch-choices"><datalist id="branches"><option value="master"></option><option value="fix-tabs"></option><option value="wt"></option><option value="spike"></option></datalist>'
+                ),
+            ),
+            (
+                "a repository's choices offer its worktrees' branches to stack on, after the default branch",
+                '<select name="stack_on"><option value="">nothing: start from the default branch</option><option value="fix-tabs">fix-tabs</option><option value="wt">wt</option></select>'
+                in suggestions[2],
+            ),
+            ("a clone with no worktrees has nothing to stack on", 'name="stack_on"' not in remembered[2]),
+            (
+                "opening a branch stacked on another passes it to new",
+                stacked[0] == 303 and stacked_ran[-5:] == ["--stack-on", "wt", "--", "/p/dotfiles", "x"],
+            ),
+            ("a refused stacked submission keeps what it stacked on", '<option value="wt" selected>wt</option>' in stacked_blank[2]),
+            ("a poll that finds the session links it, and stops", "session_new" in polled[2] and "hx-get" not in polled[2]),
+            ("a poll that does not, asks again", 'hx-get="/opened?name=r%3Ab&amp;checks=2"' in waiting[2]),
+            ("a poll naming nothing is the client's error", unnamed[0] == 400),
+            ("anything else is not found", missing[0] == 404),
+            (
+                "opening runs new with Claude in the tab, then goes to the page that waits for it",
+                opened[0] == 303
+                and opened[1].get(b"location") == b"/?opened=ray%3Afeat/x"
+                and opened_ran[0][-3:] == ["--", "/p/ray", "feat/x"]
+                and "--no-focus" in opened_ran[0],
+            ),
+            ("opening remembers the clone", opened[1].get(b"set-cookie", b"").startswith(f"{REMEMBERED_COOKIE}=%2Fp%2Fray;".encode())),
+            ("a submission from elsewhere is refused, running nothing", forged[0] == 403 and len(opened_ran) == 1),
+            ("a refused submission comes back as sent", blank[0] == 400 and '<option value="/p/ray" selected>' in blank[2]),
+            (
+                "cloning runs gh, then goes to the page with the clone selected",
+                cloned[0] == 303
+                and cloned[1].get(b"location") == b"/?cloned=%2Fw%2Fnew.repo_2"
+                and ran[-1 if not failing else -2] == clone_command(Cloning(fresh, work)),
+            ),
+            (
+                "a refused clone comes back as sent, its form open",
+                taken[0] == 409 and "<details open>" in taken[2] and 'value="someone/ray"' in taken[2],
+            ),
+            ("a clone that fails says why", broken[0] == 500 and "fatal: could not read from remote" in broken[2]),
+        ]
+
+    cases += asyncio.run(web_cases())
+
+    def picked(
+        *steps: object,
+        picked_from: tuple[Section, ...] = sections,
+        branches_of: Mapping[Path, Branches] = branches,
+        start: Choosing = ChoosingClone(search=EMPTY_SEARCH),
+    ) -> Opening | None:
         return asyncio.run(
             asyncio.wait_for(
-                choose_opening(sections, branches, headless=True, dimensions=(50, 12), autopilot=[*steps, Quit()]),
+                run_chooser(picked_from, branches_of, start, headless=True, dimensions=(50, 12), autopilot=[*steps, Quit()]),
                 timeout=timedelta(seconds=30).total_seconds(),
             )
         )
 
+    many = (Section(root=projects, clones=tuple(projects / f"clone-{index:02}" for index in range(30))),)
+    frames: list[Frame] = []
+    picked(*(down for _ in range(20)), Screenshot(frames.append), picked_from=many, branches_of={})
+    screen = frames[0].text(ansi=False) if frames else ""
+
     cases += [
-        ("the app hands back what was chosen", picked(*typed("ray"), enter, *typed("x"), enter) == Opening(projects / "ray", "x")),
+        ("the app hands back what was chosen", picked(*typed("ray"), enter, *typed("x"), enter) == Opening(projects / "ray", "x", None)),
+        (
+            "each step's query edits at the cursor",
+            picked(*typed("ra"), KeyPressed(key=Key.Home), *typed("x"), KeyPressed(key=Key.Backspace), enter, *typed("ab"), KeyPressed(key=Key.Left), *typed("-"), enter)
+            == Opening(projects / "ray", "a-b", None),
+        ),
         ("the app hands back nothing when left", picked(escape) is None),
+        (
+            "the app can start at a clone's branches, as it does after cloning one",
+            picked(enter, start=ChoosingBranch(clone_search=EMPTY_SEARCH, clone=work / "service", search=EMPTY_SEARCH))
+            == Opening(work / "service", "Feature", None),
+        ),
+        ("moving past the rows shown scrolls the highlight into view", "clone-20" in screen and "clone-00" not in screen),
     ]
 
     failures = [name for name, passed in cases if not passed]

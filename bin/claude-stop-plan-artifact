@@ -3,12 +3,35 @@
 #
 # A plan is a `.md` file carrying an `Artifact: <url>` line, anything under `plans/`, or a `PLAN.md`.
 # Its page is derived by `plan-artifact`, so the only thing to decide is when to rebuild it: once the
-# turn is over and the plan has settled, rather than after every edit. Each plan's content (less its
-# `Artifact:` line, so adding the link after a first publish is not a change) is nudged about once.
+# turn is over and the plan has settled, rather than after every edit. Each plan is nudged about at
+# most once per session: having republished once, the model keeps doing it unprompted, so a second
+# nudge spends tokens restating what it already knows. A plan's content (less its `Artifact:` line,
+# so adding the link after a first publish is not a change) is recorded whether or not it was nudged,
+# so a later session isn't asked about edits an earlier one left in the working tree.
+#
+# A plan whose current text already has a published page isn't asked about at all: Claude often
+# republishes before the stop, and a nudge then costs a turn to say so. `plan-artifact` marks each page
+# with its plan's `plan-source` mark, `claude-plan-page-published` (a PostToolUse hook on Artifact, so
+# only a publish that succeeded) passes it to `claude-stop-plan-artifact --record`, and this check
+# compares the plan's current mark (`plan-artifact --mark`) against that record. An edit made after
+# the render changes the mark, so it is asked about as before.
 #
 # Run by `claude-stop` after the finishing pass, since that pass may itself edit the plan.
 
 set -euo pipefail
+
+if [[ "${1:-}" == -h || "${1:-}" == --help ]]; then
+  sed -n '2,${/^#/!q;s/^# \{0,1\}//p;}' "$0"
+  exit 0
+fi
+if (($#)) && [[ $# -ne 2 || "$1" != --record ]]; then
+  echo "claude-stop-plan-artifact: unrecognized arguments: $*; see --help" >&2
+  exit 2
+fi
+
+# Marks of the plan texts whose pages have been published, from any repo or none (plan mode's plans
+# live outside one), so the record is per user rather than per git directory.
+PUBLISHED="${XDG_STATE_HOME:-$HOME/.local/state}/claude/plan-pages-published"
 
 # CLAUDE_HOOK_SELFTEST: set this env var to run the embedded self-tests. This marker line is how
 # `claude-hook-selftests` discovers participating hooks. Every case is a git state, so each runs
@@ -18,6 +41,9 @@ if [[ -n "${CLAUDE_HOOK_SELFTEST:-}" ]]; then
   fails=0
   workdir=$(realpath "$(mktemp -d)")
   trap 'rm -rf "$workdir"' EXIT
+  # The published record is per user, so the tests keep theirs in the sandbox.
+  export XDG_STATE_HOME="$workdir/state"
+  PUBLISHED="$XDG_STATE_HOME/claude/plan-pages-published"
   # During a `git commit` GIT_INDEX_FILE points at the outer repo's index; the sandbox needs its own.
   # shellcheck disable=SC2207
   unset_git=($(git rev-parse --local-env-vars | sed 's/^/-u /'))
@@ -32,8 +58,12 @@ if [[ -n "${CLAUDE_HOOK_SELFTEST:-}" ]]; then
   git -C "$repo" add -A
   git -C "$repo" commit -q -m init
 
+  SESSION=session-a1
+  PROMPT=""
+  BIN_DIR=$(dirname "$SELF")
   call() {
-    OUT=$(cd "$repo" && env "${unset_git[@]}" CLAUDE_HOOK_SELFTEST= "$SELF" </dev/null 2>&1) ||
+    OUT=$(cd "$repo" && jq -cn --arg s "$SESSION" --arg p "$PROMPT" '{session_id: $s, prompt_id: $p}' |
+    env "${unset_git[@]}" PATH="$BIN_DIR:$PATH" CLAUDE_HOOK_SELFTEST= "$SELF" 2>&1) ||
     { printf 'FAIL exited non-zero :: %s\n' "$OUT"; fails=1; }
   }
   silent() {
@@ -53,11 +83,17 @@ if [[ -n "${CLAUDE_HOOK_SELFTEST:-}" ]]; then
   silent "the same edit is not asked about twice"
 
   printf 'Step three.\n' >>"$repo/plans/ship.md"
-  names "a further edit is asked about again" "plans/ship.md"
+  silent "a further edit in the same session is not asked about"
+
+  SESSION=session-b2
+  silent "a new session is not asked about content an earlier one already covered"
+  printf 'Step four.\n' >>"$repo/plans/ship.md"
+  names "a new session's edit is asked about" "plans/ship.md"
 
   printf '# New\n\nIdea.\n' >"$repo/PLAN.md"
   names "a new PLAN.md is named as unpublished" "PLAN.md (not published yet)"
   printf '# New\n\nArtifact: https://claude.ai/code/artifact/def\n\nIdea.\n' >"$repo/PLAN.md"
+  SESSION=session-c3
   silent "adding the Artifact line after publishing is not a change"
 
   printf 'More.\n' >>"$repo/docs/guide.md"
@@ -65,6 +101,30 @@ if [[ -n "${CLAUDE_HOOK_SELFTEST:-}" ]]; then
 
   printf '# Notes\n\nArtifact: https://claude.ai/code/artifact/ghi\n' >"$repo/docs/notes.md"
   names "any file with an Artifact line is a plan" "docs/notes.md (published at"
+
+  # --- a plan committed during the turn changed all the same ---
+  printf '# Later\n\nStep one.\n' >"$repo/plans/later.md"
+  git -C "$repo" add plans/later.md
+  env "${unset_git[@]}" git -C "$repo" commit -q -m "add later"
+  SESSION=session-d4
+  PROMPT=prompt-d4
+  (cd "$repo" && jq -cn '{prompt_id: "prompt-d4", session_id: "session-d4"}' |
+  env "${unset_git[@]}" CLAUDE_HOOK_SELFTEST= "$BIN_DIR/claude-prompt-snapshot")
+  printf 'Step two.\n' >>"$repo/plans/later.md"
+  env "${unset_git[@]}" git -C "$repo" commit -q -am "edit later"
+  names "a plan committed since the prompt started is named" "plans/later.md"
+
+  # --- a plan whose current text already has a published page ---
+  SESSION=session-e5
+  PROMPT=""
+  printf 'Step five.\n' >>"$repo/plans/ship.md"
+  MARK=$(cd "$repo" && CLAUDE_HOOK_SELFTEST= "$BIN_DIR/plan-artifact" --mark plans/ship.md)
+  CLAUDE_HOOK_SELFTEST= "$SELF" --record "$MARK"
+  CLAUDE_HOOK_SELFTEST= "$SELF" --record "$MARK"
+  [[ "$(grep -cxF "$MARK" "$PUBLISHED")" == 1 ]] || { printf 'FAIL a mark is recorded once\n'; fails=1; }
+  silent "a plan published at its current text is not asked about"
+  printf 'Step six.\n' >>"$repo/plans/ship.md"
+  names "an edit after the publish is asked about" "plans/ship.md"
 
   rm "$repo/plans/ship.md"
   silent "a deleted plan has no page to rebuild"
@@ -75,7 +135,22 @@ if [[ -n "${CLAUDE_HOOK_SELFTEST:-}" ]]; then
   exit "$fails"
 fi
 
-cat >/dev/null
+# `--record <mark>`: a page showing the plan text with this mark has been published.
+if [[ "${1:-}" == --record ]]; then
+  [[ "${2:-}" =~ ^[0-9a-f]{40}$ ]] || { echo "usage: claude-stop-plan-artifact --record <plan-source mark>" >&2; exit 2; }
+  mkdir -p "$(dirname "$PUBLISHED")"
+  grep -qxsF "$2" "$PUBLISHED" || printf '%s\n' "$2" >>"$PUBLISHED"
+  # Only recent pages matter, and a mark that ages out costs nothing but one more nudge. The record is
+  # shared by every session on the machine, so each trim writes its own temporary file: a fixed name
+  # lets two publishes at once truncate each other's copy, and the second `mv` then fails the hook.
+  TRIMMED=$(mktemp "$PUBLISHED.XXXXXX")
+  tail -n 500 "$PUBLISHED" >"$TRIMMED" && mv "$TRIMMED" "$PUBLISHED"
+  exit 0
+fi
+
+INPUT=$(cat)
+SESSION_ID=$(jq -r '.session_id // ""' <<<"$INPUT")
+PROMPT_ID=$(jq -r '.prompt_id // ""' <<<"$INPUT")
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 cd "$ROOT"
@@ -83,11 +158,15 @@ NUDGED="$(git rev-parse --git-dir)/claude-plan-artifact-nudged"
 
 ARTIFACT_LINE='^Artifact:[[:space:]]*[^[:space:]]+[[:space:]]*$'
 
-# Markdown changed against HEAD or new and untracked; a repository with no commits yet has no HEAD to
-# diff against, so only the untracked files count there.
+# Markdown changed since the prompt started, or new and untracked. The base is the prompt's starting
+# HEAD rather than HEAD, since Claude commits during a turn and a plan committed before the stop
+# changed all the same; a prompt with no snapshot and no earlier stop to adopt falls back to HEAD.
+# A repository with no commits yet has nothing to diff against, so only the untracked files count
+# there.
+BASE=$(claude-prompt-snapshot start "$PROMPT_ID" 2>/dev/null || true)
 CHANGED=$(
   {
-    git diff --name-only HEAD -- '*.md' 2>/dev/null || true
+    git diff --name-only "${BASE:-HEAD}" -- '*.md' 2>/dev/null || true
     git ls-files --others --exclude-standard -- '*.md'
   } | sort -u
 )
@@ -101,7 +180,12 @@ while IFS= read -r path; do
   # Adding the link also adds the blank line under it, so runs of blank lines are squeezed first.
   KEY=$({ printf '%s\n' "$path"; { grep -vE "$ARTIFACT_LINE" "$path" || true; } | cat -s; } | sha1sum | cut -d' ' -f1)
   grep -qxsF "$KEY" "$NUDGED" && continue
+  MARK=$(plan-artifact --mark "$path" 2>/dev/null || true)
+  [[ -n "$MARK" ]] && grep -qxsF "$MARK" "$PUBLISHED" && continue
   printf '%s\n' "$KEY" >>"$NUDGED"
+  SESSION_KEY=$(printf '%s\n%s\n' "$SESSION_ID" "$path" | sha1sum | cut -d' ' -f1)
+  grep -qxsF "$SESSION_KEY" "$NUDGED" && continue
+  printf '%s\n' "$SESSION_KEY" >>"$NUDGED"
   URL=$(grep -m1 -E "$ARTIFACT_LINE" "$path" | sed -E 's/^Artifact:[[:space:]]*//; s/[[:space:]]*$//' || true)
   if [[ -n "$URL" ]]; then
     LINES+="- $path (published at $URL)"$'\n'
@@ -110,15 +194,17 @@ while IFS= read -r path; do
   fi
 done <<<"$CHANGED"
 
-[[ -n "$LINES" ]] || exit 0
-
 # Keep the record short; only recent content matters, and an old key costs nothing but a re-ask.
-tail -n 200 "$NUDGED" >"$NUDGED.tmp" && mv "$NUDGED.tmp" "$NUDGED"
+if [[ -f "$NUDGED" ]]; then
+  tail -n 200 "$NUDGED" >"$NUDGED.tmp" && mv "$NUDGED.tmp" "$NUDGED"
+fi
+
+[[ -n "$LINES" ]] || exit 0
 
 CONTEXT="These plans changed, so their published pages are out of date:
 
 ${LINES}
-For each one, run \`plan-artifact <plan.md> <scratchpad>/<name>.html\` and publish that file with the Artifact tool. Where the plan has a URL, pass it as \`url\` (read the artifact first if this session hasn't published it); where it has none, publish it new and add an \`Artifact: <url>\` line directly under the plan's \`# Title\`. Don't edit the generated HTML: change the plan and run the script again. Then reply with the link, in one line."
+For each one, run \`plan-artifact <plan.md> <scratchpad>/<name>.html\` and publish that file with the Artifact tool. Where the plan has a URL, pass it as \`url\` with \`force: true\` and don't read the artifact first: the user has authorized discarding whatever version is live, since the page is derived from the plan and an earlier render holds nothing to merge; where it has none, publish it new and add an \`Artifact: <url>\` line directly under the plan's \`# Title\`. Don't edit the generated HTML: change the plan and run the script again. Then reply with the link, in one line."
 
 jq -n --arg ctx "$CONTEXT" \
   '{systemMessage: "[claude-stop-plan-artifact] plan page out of date", hookSpecificOutput: {hookEventName: "Stop", additionalContext: $ctx}}'

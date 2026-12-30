@@ -1,40 +1,104 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
-# requires-python = ">=3.13"
-# dependencies = ["without-html>=0.0.10", "markdown-it-py>=4.0", "mdit-py-plugins>=0.6"]
+# requires-python = ">=3.14"
+# dependencies = ["without-html==0.0.10", "markdown-it-py==4.2.0", "mdit-py-plugins==0.6.1", "pygments==2.21.0"]
+#
+# [tool.uv]
+# exclude-newer = "7 days"
+# exclude-newer-package = { without-html = false }
 # ///
 """
 Render a plan's markdown into the HTML page published as its Artifact.
 
 The `.md` is the plan; the page is derived from it every time, never edited by hand, so there is no
 second copy to drift and no page source to keep between sessions. Anything visual belongs in the
-markdown itself, which keeps a plan self-contained:
+markdown itself, which keeps a plan self-contained.
 
-- a ```` ```mermaid ```` fence becomes `<pre class="mermaid">`, which Artifacts draw natively;
-- a raw `<svg>` written into the markdown passes through as-is. Keep blank lines out of it (markdown
-  ends an HTML block at the first one), and color it from the page's tokens so it follows the theme:
-  `currentColor`, `var(--ink)`, `var(--muted)`, `var(--accent)`, `var(--rule)`, `var(--surface)`.
+What a plan can use:
 
-The `Artifact: <url>` line under the title is bookkeeping for whoever republishes, so it is left out
-of the page. Usage: `plan-artifact plans/thing.md <out.html>`.
+- GitHub-flavored markdown, so the plan reads the same on GitHub: tables, strikethrough, bare-URL
+  autolinks, footnotes (`[^1]`), and alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`,
+  `[!CAUTION]`).
+- The first `#` heading is the page's title, at the very top; the outline beside it leads with the
+  title, then `##` and `###` headings. Every heading, the title included, has an anchor and a
+  faint `#` link beside it, so any section can be linked to as `<artifact-url>#<slug>`, slugged
+  the way GitHub does it, and the title's slug is the top of the page.
+- Task items (`- [ ]`, `- [x]`) are counted into a progress bar under the title.
+- A table with five or more columns, or a `<figure class="wide">`, widens the page, so a catalogue,
+  a matrix, or a large diagram isn't squeezed.
+- A fenced code block is highlighted in the `github-dark` style when its info string names a
+  language Pygments knows (` ```python `, ` ```toml `), at render time, so the page loads no
+  highlighter; any other fence is shown plain in the same dark box.
+- A ```` ```mermaid ```` fence and an `<svg>` that starts a line are each shown as a diagram at
+  its natural size, where text drawn at 16px is as large as the prose, rather than shrunk to the
+  column: a diagram wider than the column scrolls sideways (or drags, with a mouse), and the bar
+  above it zooms, fits it to the column, or resets it. An `<svg>`'s natural size is its `width`
+  and `height` in pixels, or else its `viewBox`, which it needs in order to zoom. The page loads a
+  pinned mermaid build only when the plan has a mermaid fence, and redraws those diagrams in the
+  page's colors when the theme changes; without scripts their source shows instead. An `<svg>`
+  inside a `<figure>` is left as the figure lays it out, unless the figure wraps it in
+  `<div class="diagram">`.
+- Raw HTML passes through: `<details>`/`<summary>` to fold away detail, `<kbd>`, `<sup>`/`<sub>`,
+  `<svg>`, and `<figure>`. An `<svg>` or `<figure>` that starts a line is one raw block through
+  its closing tag, with any blank lines inside it dropped (a blank line inside a `<pre>` or a JS
+  template literal goes too), and one that is never closed is an error. Any other HTML block ends
+  at the first blank line, so to write markdown inside `<details>`, leave a blank line after
+  `</summary>` and before `</details>`; a `<figure>` whose opening line is followed by a blank line
+  works the same way, which is how a mermaid fence goes inside a `<figure class="wide">`.
+- Color an `<svg>` from the page's tokens so it follows the theme: `currentColor`, `var(--ink)`,
+  `var(--muted)`, `var(--accent)`, `var(--rule)`, `var(--surface)`, `var(--paper)`.
+- A `<figure>` can carry its own `<style>` and `<script>`, for a diagram with its own palette or
+  controls. They share the page with everything else, so scope every rule under the figure's own
+  class, prefix its custom properties, ids and marker ids (`--net-forge`, `net-arrow`), and never
+  style `:root`, `body` or a bare element. Take neutrals from the page's tokens, and theme the
+  rest with the page's selectors: values on the figure's class, then again under
+  `@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .net { ... } }` and
+  `:root[data-theme="dark"] .net { ... }`. Write the markup so the figure is complete before its
+  script runs; the script adds interaction, never content.
+
+An `Artifact: <url>` line directly under the title is bookkeeping for whoever republishes, so it is
+left out of the page.
+
+The output must be an `.html` path, and an existing file there is overwritten only if it is a page
+this script wrote. That keeps a mistyped output path from clobbering an unrelated file, which is
+what makes it safe to run without a permission prompt.
+
+The page carries a `plan-source` mark, a hash of the plan's path and text, so publishing the page
+records which version of the plan it shows (`claude-plan-page-published`) without the page spelling
+out where the plan lives. The hash keeps the path out of sight, not secret: a reader with the text
+who guesses the path can confirm the guess. `plan-artifact --mark <plan.md>` prints a plan's current
+mark. A plan with an `Artifact:` line also marks the page with a `plan-page` hash of that URL (the
+URL itself stays out of the page), so a publish of the page to some other artifact isn't recorded as
+publishing the plan.
 """
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import os
 import re
-import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from markdown_it import MarkdownIt
+from markdown_it.renderer import RendererHTML
 from markdown_it.token import Token
+from markdown_it.utils import OptionsDict
 from markupsafe import Markup, escape
 from mdit_py_plugins.anchors import anchors_plugin
-from mdit_py_plugins.tasklists import tasklists_plugin
-from without_html import a, article, details, div, header, li, link, meta, nav, ol, p, render, span, style, summary, title
+from mdit_py_plugins.gfm import gfm_plugin
+from pygments import highlight
+from pygments.formatters import HtmlFormatter
+from pygments.lexers import get_lexer_by_name
+from pygments.util import ClassNotFound
+from without_html import a, article, details, div, header, li, link, meta, nav, ol, render, script, span, style, summary, title
 
-ARTIFACT_LINE = re.compile(r"^Artifact:\s*\S+\s*$")
+ARTIFACT_LINE = re.compile(r"^Artifact:\s*(\S+)\s*$")
+
+# Marks a page as this script's, so a rerun may overwrite it and nothing else.
+GENERATOR = '<meta name="generator" content="plan-artifact">'
 
 # Drafting-table plan page: an outline rail beside one measured column of prose; collapses to a
 # disclosure above the article at phone width.
@@ -48,6 +112,9 @@ STYLESHEET = """
   --accent: #1d5b79;
   --accent-wash: #e3eef4;
   --done: #2f6b46;
+  --important: #6a4bb0;
+  --warn: #8a5a00;
+  --danger: #b23a3a;
   --display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
   --body: "Atkinson Hyperlegible Next", "Atkinson Hyperlegible", system-ui, sans-serif;
   --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
@@ -63,6 +130,9 @@ STYLESHEET = """
     --accent: #7bbedd;
     --accent-wash: #1b3140;
     --done: #8fcfa4;
+    --important: #b9a3ec;
+    --warn: #e2b55c;
+    --danger: #f08c8c;
   }
 }
 :root[data-theme="dark"] {
@@ -75,6 +145,9 @@ STYLESHEET = """
   --accent: #7bbedd;
   --accent-wash: #1b3140;
   --done: #8fcfa4;
+  --important: #b9a3ec;
+  --warn: #e2b55c;
+  --danger: #f08c8c;
 }
 body {
   background: var(--paper);
@@ -90,17 +163,17 @@ body {
   justify-content: center;
   padding-block: 2.5rem 4rem;
 }
+/* A plan carrying a wide table (a catalogue, a matrix) or a wide figure widens the article column so
+   it isn't squeezed into the prose measure; paragraphs and list items keep their 68ch cap regardless. */
+.page.wide { grid-template-columns: minmax(0, 13rem) minmax(0, 90rem); gap: 2.5rem; }
+.page.wide .plan table { font-size: 0.86rem; line-height: 1.45; }
 .masthead { grid-column: 1 / -1; display: grid; gap: 0.6rem; }
-.eyebrow {
-  font: 600 0.75rem/1 var(--mono);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--muted);
-}
 .masthead h1 {
   font: 650 clamp(1.9rem, 4vw, 2.6rem)/1.15 var(--display);
   margin: 0;
   text-wrap: balance;
+  /* Taller than everything above the title, so scrolling to its anchor clamps to the very top. */
+  scroll-margin-top: 5rem;
 }
 .progress { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
 .chip {
@@ -113,7 +186,14 @@ body {
 }
 .bar { flex: 1 1 8rem; max-width: 14rem; height: 6px; border-radius: 3px; background: var(--rule); overflow: hidden; }
 .bar > span { display: block; height: 100%; background: var(--done); }
-.outline { position: sticky; top: calc(env(safe-area-inset-top, 0px) + 1.5rem); align-self: start; }
+.outline {
+  position: sticky;
+  top: calc(env(safe-area-inset-top, 0px) + 1.5rem);
+  align-self: start;
+  max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 3rem);
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
 .outline summary { display: none; }
 .outline ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.15rem; }
 .outline a {
@@ -129,8 +209,13 @@ body {
 .outline .sub a { padding-left: 1.4rem; font-size: 0.85rem; }
 .outline code { font: 0.9em var(--mono); overflow-wrap: anywhere; }
 .plan { min-width: 0; }
+.masthead .header-anchor { margin-left: 0.5rem; color: var(--muted); font-weight: 400; text-decoration: none; opacity: 0.4; }
+.masthead h1:hover .header-anchor, .masthead .header-anchor:focus-visible { opacity: 1; }
 .plan > :first-child { margin-top: 0; }
-.plan h2, .plan h3 { font-family: var(--display); text-wrap: balance; scroll-margin-top: 1.5rem; }
+.plan :is(h2, h3, h4, h5, h6) { scroll-margin-top: 1.5rem; }
+.plan h2, .plan h3 { font-family: var(--display); text-wrap: balance; }
+.plan .header-anchor { margin-left: 0.4rem; color: var(--muted); font-weight: 400; text-decoration: none; opacity: 0.4; }
+.plan :is(h2, h3, h4, h5, h6):hover .header-anchor, .plan .header-anchor:focus-visible { opacity: 1; }
 .plan h2 { font-size: 1.45rem; font-weight: 650; margin: 2.6rem 0 0.8rem; padding-top: 1.2rem; border-top: 1px solid var(--rule); }
 .plan h3 { font-size: 1.12rem; font-weight: 600; margin: 1.8rem 0 0.5rem; }
 .plan h4 { font-size: 1rem; margin: 1.4rem 0 0.4rem; }
@@ -138,8 +223,31 @@ body {
 .plan a { color: var(--accent); text-underline-offset: 0.15em; }
 .plan code { font: 0.88em var(--mono); background: var(--accent-wash); border-radius: 4px; padding: 0.1em 0.3em; overflow-wrap: anywhere; }
 .plan pre { overflow-x: auto; background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 0.9rem 1rem; }
-.plan pre code { background: none; padding: 0; font-size: 0.85rem; line-height: 1.5; }
-.plan pre.mermaid { background: var(--surface); text-align: center; }
+.plan pre code { background: none; padding: 0; color: inherit; font-size: 0.85rem; line-height: 1.5; }
+.plan pre.highlight { color-scheme: dark; border-color: #30363d; }
+.plan .diagram { margin: 1.5rem 0; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); }
+.plan .diagram-source { margin: 0; border: none; }
+.plan .diagram-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--rule); }
+.plan .diagram-tools output { margin-right: auto; color: var(--muted); font: 600 0.75rem/1 var(--mono); font-variant-numeric: tabular-nums; }
+.plan .diagram-tools button {
+  font: 600 0.75rem/1 var(--mono);
+  color: var(--muted);
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  min-width: 2.2rem;
+  min-height: 2rem;
+  padding: 0 0.6rem;
+  cursor: pointer;
+}
+.plan .diagram-tools button:hover { color: var(--accent); border-color: var(--accent); }
+.plan .diagram-tools button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.plan .diagram-view { overflow-x: auto; padding: 1rem; scrollbar-width: thin; }
+.plan .diagram-view.draggable { cursor: grab; }
+.plan .diagram-view.dragging { cursor: grabbing; user-select: none; }
+.plan .diagram-view svg { display: block; margin-inline: auto; max-width: none; }
+/* Pre-wrapped, so the caret under a mermaid parse error still points at the column it names. */
+.plan .diagram-error { color: var(--danger); font: 0.85rem var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; padding: 0.5rem 1rem 0; margin: 0; }
 .plan blockquote { margin: 1rem 0; padding: 0.2rem 1rem; border-left: 3px solid var(--accent); color: var(--muted); }
 .plan .table-wrap { overflow-x: auto; }
 .plan table { border-collapse: collapse; font-size: 0.92rem; margin: 1rem 0; }
@@ -147,13 +255,30 @@ body {
 .plan th { font-family: var(--display); font-weight: 600; }
 .plan svg { max-width: 100%; height: auto; color: var(--ink); }
 .plan img { max-width: 100%; }
+.plan figure { margin: 1.5rem 0; min-width: 0; }
+.plan figcaption { color: var(--muted); font-size: 0.88rem; margin-top: 0.5rem; max-width: 68ch; }
 .plan .contains-task-list { list-style: none; padding-left: 1.7rem; }
 .plan .task-list-item-checkbox { accent-color: var(--done); margin: 0 0.5rem 0 -1.7rem; width: 1.2rem; vertical-align: -0.1em; }
 .plan hr { border: none; border-top: 1px solid var(--rule); margin: 2rem 0; }
+.plan .markdown-alert { --tone: var(--accent); margin: 1rem 0; padding: 0.2rem 1rem; border-left: 3px solid var(--tone); background: var(--surface); border-radius: 0 6px 6px 0; max-width: 68ch; }
+.plan .markdown-alert-tip { --tone: var(--done); }
+.plan .markdown-alert-important { --tone: var(--important); }
+.plan .markdown-alert-warning { --tone: var(--warn); }
+.plan .markdown-alert-caution { --tone: var(--danger); }
+.plan .markdown-alert-title { font: 600 0.8rem/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--tone); margin-block: 0.7rem 0.4rem; }
+.plan details { margin: 1rem 0; padding: 0.4rem 1rem; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); }
+.plan details[open] { padding-bottom: 0.8rem; }
+.plan summary { cursor: pointer; font-weight: 600; padding-block: 0.2rem; }
+.plan summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.plan kbd { font: 0.82em var(--mono); padding: 0.1em 0.4em; border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4px; background: var(--surface); }
+.plan .footnote-ref a { text-decoration: none; font-size: 0.8em; }
+.plan .footnotes-sep { display: none; }
+.plan .footnotes { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--rule); font-size: 0.88rem; color: var(--muted); }
+.plan .footnote-backref { text-decoration: none; }
 a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (max-width: 52rem) {
-  .page { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; padding-block: 1.5rem 3rem; }
-  .outline { position: static; }
+  .page, .page.wide { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; padding-block: 1.5rem 3rem; }
+  .outline { position: static; max-height: none; overflow-y: visible; }
   .outline summary { display: list-item; cursor: pointer; font: 600 0.8rem/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); padding-block: 0.5rem; }
   .outline:not([open]) ol { display: none; }
 }
@@ -163,6 +288,235 @@ FONTS = (
     "https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;600"
     "&family=Bricolage+Grotesque:opsz,wght@12..96,600..700&family=JetBrains+Mono:wght@400;600&display=swap"
 )
+
+# Every fence, highlighted or not, is a `.highlight` box, so plain code sits in the same dark style.
+HIGHLIGHTER = HtmlFormatter(style="github-dark", nowrap=True)
+HIGHLIGHT_STYLESHEET = "\n".join(
+    [*HIGHLIGHTER.get_background_style_defs(".plan .highlight"), *HIGHLIGHTER.get_token_style_defs(".plan .highlight")]
+)
+
+# The IIFE build, which defines the `mermaid` global the diagram script calls. The integrity hash pins
+# the bytes, so bumping the version means taking the new file's hash from cdnjs's API too.
+MERMAID = "https://cdnjs.cloudflare.com/ajax/libs/mermaid/12.4.1/mermaid.min.js"
+MERMAID_INTEGRITY = "sha512-emFFPYePijlf582lkUxroFFhHkTnsz9HvemlDA4i1TS2G+LX12HVNMoCOnEP2x/Quu8rtcXXKNOnFLWoyI2Uyw=="
+
+# Sizes each `.diagram`'s drawing and adds the zoom bar, drawing mermaid ones from their source first.
+# The page renders mermaid itself rather than leaving `pre.mermaid` to the viewer, which shrinks every
+# diagram to the column's width: here a drawing is shown at its natural size (text as large as the
+# prose) and scrolls sideways when wider. Mermaid sizing goes through the viewBox rather than its
+# per-diagram-type `useMaxWidth`, so every diagram type behaves the same. Renders run one at a time,
+# and a newer pass (a theme change) abandons an older one, since mermaid's render isn't safe to
+# interleave.
+DIAGRAM_SCRIPT = """
+(() => {
+  const diagrams = [...document.querySelectorAll(".plan .diagram")];
+  if (!diagrams.length) return;
+  const drawn = diagrams.filter((diagram) => diagram.querySelector(".diagram-source"));
+  const root = document.documentElement;
+  const dark = matchMedia("(prefers-color-scheme: dark)");
+  const token = (name) => getComputedStyle(root).getPropertyValue(name).trim();
+  const STEP = 1.25, MIN = 0.2, MAX = 4;
+  const state = new Map(diagrams.map((diagram) => [diagram, { scale: 1, fit: false, shown: 1 }]));
+  let generation = 0;
+
+  function configure() {
+    const isDark = root.dataset.theme === "dark" || (root.dataset.theme !== "light" && dark.matches);
+    mermaid.initialize({
+      startOnLoad: false,
+      theme: "base",
+      fontFamily: token("--body"),
+      themeVariables: {
+        darkMode: isDark,
+        fontFamily: token("--body"),
+        fontSize: "16px",
+        background: token("--surface"),
+        primaryColor: token("--accent-wash"),
+        primaryTextColor: token("--ink"),
+        primaryBorderColor: token("--accent"),
+        secondaryColor: token("--paper"),
+        tertiaryColor: token("--surface"),
+        lineColor: token("--muted"),
+        textColor: token("--ink"),
+        noteBkgColor: token("--paper"),
+        noteTextColor: token("--ink"),
+        noteBorderColor: token("--rule"),
+        edgeLabelBackground: token("--surface"),
+        // The theme's default is a light gray shadow, which glows around nodes on the dark palette.
+        dropShadow: "none",
+      },
+    });
+  }
+
+  function fitScale(diagram) {
+    const view = diagram.querySelector(".diagram-view");
+    const padding = getComputedStyle(view);
+    const room = view.clientWidth - parseFloat(padding.paddingLeft) - parseFloat(padding.paddingRight);
+    return Math.min(1, room / Number(view.querySelector("svg").dataset.width));
+  }
+
+  // Resizes the drawing, keeping the point at the middle of the view where it was.
+  function apply(diagram) {
+    const view = diagram.querySelector(".diagram-view");
+    const svg = view?.querySelector("svg");
+    if (!svg) return;
+    const s = state.get(diagram);
+    const scale = s.fit ? fitScale(diagram) : s.scale;
+    const middle = (view.scrollLeft + view.clientWidth / 2) / s.shown;
+    svg.style.width = `${Number(svg.dataset.width) * scale}px`;
+    svg.style.height = `${Number(svg.dataset.height) * scale}px`;
+    view.scrollLeft = middle * scale - view.clientWidth / 2;
+    s.shown = scale;
+    diagram.querySelector(".diagram-tools output").value = `${Math.round(scale * 100)}%`;
+    view.classList.toggle("draggable", view.scrollWidth > view.clientWidth);
+  }
+
+  function toolbar(diagram) {
+    const bar = document.createElement("div");
+    bar.className = "diagram-tools";
+    const output = document.createElement("output");
+    output.setAttribute("aria-label", "Zoom");
+    const button = (label, name, act) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.title = name;
+      b.setAttribute("aria-label", name);
+      b.addEventListener("click", () => {
+        act(state.get(diagram));
+        apply(diagram);
+      });
+      return b;
+    };
+    const zoom = (s, by) => {
+      s.scale = Math.min(MAX, Math.max(MIN, s.shown * by));
+      s.fit = false;
+    };
+    bar.append(
+      output,
+      button("\u2212", "Zoom out", (s) => zoom(s, 1 / STEP)),
+      button("+", "Zoom in", (s) => zoom(s, STEP)),
+      button("Fit", "Fit to width", (s) => { s.fit = true; }),
+      button("1:1", "Actual size", (s) => { s.fit = false; s.scale = 1; }),
+    );
+    return bar;
+  }
+
+  // Touch already scrolls the view; this gives a mouse the same by dragging.
+  function draggable(view) {
+    let start = null;
+    view.addEventListener("pointerdown", (event) => {
+      if (event.pointerType !== "mouse" || event.button !== 0 || view.scrollWidth <= view.clientWidth) return;
+      start = { x: event.clientX, left: view.scrollLeft };
+      view.setPointerCapture(event.pointerId);
+      view.classList.add("dragging");
+    });
+    view.addEventListener("pointermove", (event) => {
+      if (start) view.scrollLeft = start.left - (event.clientX - start.x);
+    });
+    const end = () => {
+      start = null;
+      view.classList.remove("dragging");
+    };
+    view.addEventListener("pointerup", end);
+    view.addEventListener("pointercancel", end);
+  }
+
+  // The view a drawing scrolls in, and the bar above it, made once per diagram. A raw <svg>
+  // arrives already in its view; a mermaid diagram gets one on its first draw.
+  function frame(diagram) {
+    let view = diagram.querySelector(".diagram-view");
+    if (!view) {
+      view = document.createElement("div");
+      view.className = "diagram-view";
+      diagram.append(view);
+    }
+    if (!diagram.querySelector(".diagram-tools")) {
+      diagram.prepend(toolbar(diagram));
+      draggable(view);
+    }
+    return view;
+  }
+
+  // Takes over a drawing's size: its own width and height when given in pixels, else its viewBox.
+  // A drawing with no viewBox can't scale, so it keeps its own size and gets no bar.
+  function adopt(diagram, svg) {
+    const box = svg.viewBox.baseVal;
+    if (!box || !box.width || !box.height) return false;
+    const pixels = (name) => {
+      const value = svg.getAttribute(name)?.trim();
+      return value && /^[0-9.]+(px)?$/.test(value) ? parseFloat(value) : null;
+    };
+    const width = pixels("width") ?? box.width;
+    svg.dataset.width = width;
+    svg.dataset.height = pixels("height") ?? (width * box.height) / box.width;
+    svg.removeAttribute("width");
+    svg.removeAttribute("height");
+    svg.style.maxWidth = "none";
+    frame(diagram);
+    diagram.querySelector(".diagram-tools").hidden = false;
+    apply(diagram);
+    return true;
+  }
+
+  function show(diagram, markup) {
+    diagram.querySelector(".diagram-error")?.remove();
+    const view = frame(diagram);
+    view.hidden = false;
+    view.innerHTML = markup;
+    diagram.querySelector(".diagram-source").hidden = true;
+    adopt(diagram, view.querySelector("svg"));
+  }
+
+  function fail(diagram, error) {
+    diagram.querySelector(".diagram-error")?.remove();
+    const message = document.createElement("p");
+    message.className = "diagram-error";
+    message.textContent = `This diagram didn't draw: ${error?.message ?? error}`;
+    diagram.prepend(message);
+    for (const part of diagram.querySelectorAll(".diagram-view, .diagram-tools")) part.hidden = true;
+    diagram.querySelector(".diagram-source").hidden = false;
+  }
+
+  async function drawAll() {
+    const pass = ++generation;
+    configure();
+    for (const [index, diagram] of drawn.entries()) {
+      const id = `plan-diagram-${index}-${pass}`;
+      let drawn;
+      try {
+        drawn = await mermaid.render(id, diagram.querySelector(".diagram-source").textContent);
+      } catch (error) {
+        // A failed render leaves its scratch element behind in the body.
+        document.getElementById(`d${id}`)?.remove();
+        if (pass !== generation) return;
+        fail(diagram, error);
+        continue;
+      }
+      if (pass !== generation) return;
+      show(diagram, drawn.svg);
+    }
+  }
+
+  addEventListener("resize", () => diagrams.forEach((diagram) => state.get(diagram).fit && apply(diagram)));
+  // A figure's own `<div class="diagram">` holds its <svg> directly, so the svg moves into a view.
+  for (const diagram of diagrams) {
+    if (diagram.querySelector(".diagram-source")) continue;
+    const svg = diagram.querySelector(":scope > svg, :scope > .diagram-view > svg");
+    if (!svg) continue;
+    if (svg.parentElement === diagram) {
+      const view = document.createElement("div");
+      view.className = "diagram-view";
+      svg.before(view);
+      view.append(svg);
+    }
+    adopt(diagram, svg);
+  }
+  if (!drawn.length || typeof mermaid === "undefined") return;
+  dark.addEventListener("change", drawAll);
+  new MutationObserver(drawAll).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+  document.fonts.ready.then(drawAll);
+})();
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,34 +530,150 @@ class Heading:
 
 @dataclass(frozen=True, slots=True)
 class Plan:
-    """What the page is built from: the title, the outline, the rendered body, and its task counts."""
+    """
+    What the page is built from: the title, the outline, the rendered body, and its task counts.
+    """
 
     title: str
     title_html: Markup
+    title_anchor: str
     headings: tuple[Heading, ...]
     body: Markup
     tasks_done: int
     tasks_total: int
+    wide: bool
+    has_diagrams: bool
+    has_mermaid: bool
+    artifact: str | None
+
+
+# A table with at least this many columns gets the wide page layout.
+WIDE_TABLE_COLUMNS = 5
+
+# A figure opts into the wide page layout with a `wide` class, quoted either way.
+WIDE_FIGURE = re.compile(r"""<figure\b[^>]*\bclass=(["'])(?:(?!\1).)*?(?<![\w-])wide(?![\w-])""", re.IGNORECASE)
+
+# A figure opts its own `<svg>` into the diagram treatment by wrapping it in `<div class="diagram">`.
+DIAGRAM_CLASS = re.compile(r"""\bclass=(["'])(?:(?!\1).)*?(?<![\w-])diagram(?![\w-])""", re.IGNORECASE)
+
+# Elements that, starting a line, are one raw HTML block through their closing tag. CommonMark ends
+# such a block at the first blank line, which would split a drawing or a figure's script mid-way and
+# render the rest as paragraphs, so `join_raw_blocks` drops the blank lines inside them. A tag that
+# closes itself on its line (`<svg .../>`) opens nothing, or the count would never return to zero.
+RAW_BLOCK_OPEN = re.compile(r"<(svg|figure)(?=[\s/>]|$)(?![^<>]*/>)", re.IGNORECASE)
+RAW_BLOCK_START = re.compile(r"^ {0,3}" + RAW_BLOCK_OPEN.pattern, re.IGNORECASE)
+RAW_BLOCK_CLOSE = re.compile(r"</(svg|figure)\s*>", re.IGNORECASE)
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def join_raw_blocks(lines: list[str]) -> list[str]:
+    """
+    The plan's lines with blank lines dropped inside each `<svg>` or `<figure>` that starts a line.
+
+    Nesting is counted, so the block ends at the outer element's closing tag. Fenced code is left
+    alone, so a fence showing an `<svg>` keeps its blank lines, and an element that opens mid-line
+    stays inline HTML for markdown to handle. A `<figure>` whose opening line is followed by a blank
+    line is left alone too: that is how markdown (a mermaid fence, an image) goes inside one, as with
+    `<details>`.
+
+    Raises `ValueError` on an element that is never closed, which would otherwise swallow every
+    blank line after it and render the rest of the plan as one raw block.
+    """
+    kept: list[str] = []
+    fence: str | None = None
+    depth, opened_at = 0, 0
+    for number, line in enumerate(lines, start=1):
+        if depth == 0 and (match := FENCE.match(line)):
+            marker, rest = match.groups()
+            if fence is None:
+                fence = marker
+            # A closing fence carries no info string.
+            elif marker[0] == fence[0] and len(marker) >= len(fence) and not rest.strip():
+                fence = None
+        elif fence is None and depth > 0:
+            if not line.strip():
+                continue
+            depth = max(0, depth + len(RAW_BLOCK_OPEN.findall(line)) - len(RAW_BLOCK_CLOSE.findall(line)))
+        elif fence is None and (start := RAW_BLOCK_START.match(line)):
+            markdown_inside = start.group(1).lower() == "figure" and number < len(lines) and not lines[number].strip()
+            if not markdown_inside:
+                depth = max(0, len(RAW_BLOCK_OPEN.findall(line)) - len(RAW_BLOCK_CLOSE.findall(line)))
+                opened_at = number
+        kept.append(line)
+    if depth > 0:
+        raise ValueError(f"the <svg> or <figure> opened on line {opened_at} is never closed")
+    return kept
+
+
+def widest_table(tokens: list[Token]) -> int:
+    """The column count of the plan's widest table, read from header cells; 0 when it has none."""
+    widest, in_head, count = 0, False, 0
+    for token in tokens:
+        if token.type == "thead_open":
+            in_head, count = True, 0
+        elif token.type == "thead_close":
+            in_head, widest = False, max(widest, count)
+        elif in_head and token.type == "th_open":
+            count += 1
+    return widest
+
+
+def fence_language(token: Token) -> str:
+    """A fence's language: the first word of its info string, or `""` for a bare fence."""
+    return next(iter(token.info.split()), "")
+
+
+def is_svg_block(token: Token) -> bool:
+    """
+    Whether `token` is an `<svg>` drawn as a diagram: a raw block of its own at the top of the plan.
+
+    One inside a `<figure>` is part of the figure's block, which lays it out (and may script it).
+    """
+    return token.type == "html_block" and token.level == 0 and (start := RAW_BLOCK_START.match(token.content)) is not None and start.group(1).lower() == "svg"
+
+
+def code_block(code: str, language: str) -> str:
+    """A fence's code as a `.highlight` block, highlighted when Pygments knows `language`."""
+    try:
+        body = highlight(code, get_lexer_by_name(language), HIGHLIGHTER)
+    except ClassNotFound:
+        body = escape(code)
+    language_class = f' class="language-{escape(language)}"' if language else ""
+    return f'<pre class="highlight"><code{language_class}>{body}</code></pre>\n'
 
 
 def markdown() -> MarkdownIt:
-    """CommonMark plus tables, strikethrough, heading anchors, task lists, and mermaid fences."""
-    md = (
-        MarkdownIt("commonmark", {"html": True})
-        .enable(["table", "strikethrough"])
-        .use(anchors_plugin, min_level=2, max_level=3, permalink=False)
-        .use(tasklists_plugin)
-    )
-    default_fence = md.renderer.rules["fence"]
+    """GitHub-flavored markdown with raw HTML, plus heading anchors and permalinks, highlighted code, and diagrams."""
+    # The plugin's own `permalink` appends the link to the heading's inline tokens, where it would
+    # leak into outline labels, so it only sets ids and `heading_close` draws the link.
+    # From `#` down, so the title's anchor and the sections' are deduplicated together.
+    md = MarkdownIt("commonmark", {"html": True}).use(gfm_plugin).use(anchors_plugin, min_level=1, max_level=6, permalink=False)
 
     # Bound as a method of the renderer, hence `renderer` first.
-    def fence(renderer: object, tokens: list[Token], index: int, options: object, env: dict[str, object]) -> str:
+    def fence(renderer: RendererHTML, tokens: list[Token], index: int, options: OptionsDict, env: dict[str, object]) -> str:
         token = tokens[index]
-        if token.info.strip() == "mermaid":
-            return f'<pre class="mermaid">{escape(token.content)}</pre>\n'
-        return default_fence(tokens, index, options, env)
+        language = fence_language(token)
+        # Not `pre.mermaid`, which the viewer would draw itself, shrunk to the column.
+        if language == "mermaid":
+            return f'<div class="diagram"><pre class="diagram-source"><code>{escape(token.content)}</code></pre></div>\n'
+        return code_block(token.content, language)
+
+    def html_block(renderer: RendererHTML, tokens: list[Token], index: int, options: OptionsDict, env: dict[str, object]) -> str:
+        token = tokens[index]
+        if is_svg_block(token):
+            # In its view already, so it scrolls at its natural size even without the script.
+            return f'<div class="diagram"><div class="diagram-view">{token.content}</div></div>\n'
+        return token.content
+
+    def heading_close(renderer: RendererHTML, tokens: list[Token], index: int, options: OptionsDict, env: dict[str, object]) -> str:
+        # A heading is always heading_open, inline, heading_close.
+        anchor = tokens[index - 2].attrs.get("id")
+        permalink = f'<a class="header-anchor" href="#{escape(anchor)}" aria-label="Link to this section">#</a>' if isinstance(anchor, str) else ""
+        return permalink + renderer.renderToken(tokens, index, options, env)
 
     md.add_render_rule("fence", fence)
+    md.add_render_rule("html_block", html_block)
+    md.add_render_rule("heading_close", heading_close)
     return md
 
 
@@ -229,42 +699,83 @@ def parse_plan(source: str) -> Plan:
     The first `#` heading is the page's title and is lifted out of the body into the masthead; the
     `Artifact:` line is dropped wherever it sits. A plan with no `#` heading is titled "Plan".
     """
-    lines = [line for line in source.splitlines() if not ARTIFACT_LINE.match(line)]
+    artifact = next((match.group(1) for line in source.splitlines() if (match := ARTIFACT_LINE.match(line))), None)
+    lines = join_raw_blocks([line for line in source.splitlines() if not ARTIFACT_LINE.match(line)])
     md = markdown()
     tokens = md.parse("\n".join(lines))
-    plan_title, plan_title_html = "Plan", Markup("Plan")
     first_h1 = next((i for i, token in enumerate(tokens) if token.type == "heading_open" and token.tag == "h1"), None)
-    if first_h1 is not None:
-        plan_title, plan_title_html = inline_text(tokens[first_h1 + 1]), inline_html(md, tokens[first_h1 + 1])
-        # heading_open, inline, heading_close: the masthead shows the title instead.
-        tokens = tokens[:first_h1] + tokens[first_h1 + 3 :]
+    if first_h1 is None:
+        # Parsed with the rest rather than made up afterwards, so its anchor is deduplicated against theirs.
+        tokens, first_h1 = md.parse("\n".join(["# Plan", "", *lines])), 0
+    title_inline = tokens[first_h1 + 1]
+    title_anchor = str(tokens[first_h1].attrs["id"])
+    # heading_open, inline, heading_close: the masthead shows the title instead.
+    tokens = tokens[:first_h1] + tokens[first_h1 + 3 :]
     headings = [
         Heading(level=int(token.tag[1]), anchor=anchor, label=inline_html(md, tokens[index + 1]))
         for index, token in enumerate(tokens)
-        if token.type == "heading_open" and isinstance(anchor := token.attrs.get("id"), str)
+        if token.type == "heading_open" and token.tag in ("h2", "h3") and isinstance(anchor := token.attrs.get("id"), str)
     ]
     body = md.renderer.render(tokens, md.options, {})
     # A wide table scrolls inside its own box rather than the page.
     body = body.replace("<table>", '<div class="table-wrap"><table>').replace("</table>", "</table></div>")
-    # The task-list plugin turns each `[ ]`/`[x]` into a checkbox as the first child of its line.
-    boxes = [
-        token.children[0].content
-        for token in tokens
-        if token.type == "inline" and token.children and "task-list-item-checkbox" in token.children[0].content
-    ]
-    done, total = sum('checked="checked"' in box for box in boxes), len(boxes)
+    # A task item is a list item whose meta carries `checked`; ordinary list items carry no such key.
+    tasks = [token.meta["checked"] for token in tokens if token.type == "list_item_open" and "checked" in token.meta]
+    done, total = sum(tasks), len(tasks)
+    has_mermaid = any(token.type == "fence" and fence_language(token) == "mermaid" for token in tokens)
     return Plan(
-        title=plan_title,
-        title_html=plan_title_html,
+        title=inline_text(title_inline),
+        title_html=inline_html(md, title_inline),
+        title_anchor=title_anchor,
         headings=tuple(headings),
         body=Markup(body),
         tasks_done=done,
         tasks_total=total,
+        wide=widest_table(tokens) >= WIDE_TABLE_COLUMNS
+        or any(token.type == "html_block" and WIDE_FIGURE.search(token.content) for token in tokens),
+        has_diagrams=has_mermaid or any(is_svg_block(token) or (token.type == "html_block" and DIAGRAM_CLASS.search(token.content)) for token in tokens),
+        has_mermaid=has_mermaid,
+        artifact=artifact,
     )
 
 
-def page(plan: Plan, source_label: str) -> str:
-    """The whole page, as the Artifact tool wants it: title and styles first, no html/head/body tags."""
+def source_mark(path: Path, source: str) -> str:
+    """
+    The `plan-source` mark for the plan at `path` (absolute, its directory resolved) reading `source`.
+
+    The `Artifact:` line is left out, and runs of blank lines squeezed (adding the link adds the blank
+    line under it too), so writing the link into a plan after its first publish doesn't make the page
+    look stale. `claude-stop-plan-artifact` gets the mark from `--mark` rather than computing its own,
+    so there is one definition.
+    """
+    lines: list[str] = []
+    for line in source.splitlines():
+        if ARTIFACT_LINE.match(line) or (not line.strip() and lines and not lines[-1].strip()):
+            continue
+        lines.append(line)
+    return hashlib.sha1("\n".join([str(path), *lines]).encode()).hexdigest()
+
+
+def page_mark(url: str) -> str:
+    """
+    The `plan-page` mark for the artifact at `url`: its `git hash-object` id, so
+    `claude-plan-page-published` computes the same mark for the URL a publish went to without Python.
+    """
+    data = url.encode()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def plan_path(plan: Path) -> Path:
+    """The path a mark is computed over: absolute, with the directory's symlinks resolved."""
+    return plan.absolute().parent.resolve() / plan.name
+
+
+def page(plan: Plan, mark: str) -> str:
+    """
+    The whole page, as the Artifact tool wants it: title and styles first, no html/head/body tags.
+
+    `mark` is the plan's `source_mark`.
+    """
     progress = None
     if plan.tasks_total:
         percent = round(100 * plan.tasks_done / plan.tasks_total)
@@ -275,6 +786,11 @@ def page(plan: Plan, source_label: str) -> str:
                 span(cls="bar", attrs={"aria-hidden": "true"}, children=span(attrs={"style": f"width: {percent}%"})),
             ],
         )
+    # Links to the top go to the title's anchor, not the bare artifact URL: the viewer restores the
+    # frame's scroll position when it reloads, so the bare URL lands wherever the reader already was.
+    href = f"#{plan.title_anchor}"
+    top = li(children=a(attrs={"href": href}, children=plan.title_html))
+    title_link = f'<a class="header-anchor" href="{escape(href)}" aria-label="Link to this plan">#</a>'
     outline = details(
         cls="outline",
         attrs={"open": True},
@@ -284,8 +800,11 @@ def page(plan: Plan, source_label: str) -> str:
                 attrs={"aria-label": "Contents"},
                 children=ol(
                     children=[
-                        li(cls="sub" if heading.level == 3 else None, children=a(attrs={"href": f"#{heading.anchor}"}, children=heading.label))
-                        for heading in plan.headings
+                        top,
+                        *(
+                            li(cls="sub" if heading.level == 3 else None, children=a(attrs={"href": f"#{heading.anchor}"}, children=heading.label))
+                            for heading in plan.headings
+                        ),
                     ]
                 ),
             ),
@@ -295,21 +814,49 @@ def page(plan: Plan, source_label: str) -> str:
         [
             title(children=plan.title),
             meta(attrs={"name": "claude:viewport-fit-sides", "content": "cover"}),
+            meta(attrs={"name": "generator", "content": "plan-artifact"}),
+            meta(attrs={"name": "plan-source", "content": mark}),
+            meta(attrs={"name": "plan-page", "content": page_mark(plan.artifact)}) if plan.artifact else None,
             link(attrs={"rel": "stylesheet", "href": FONTS}),
-            style(children=Markup(STYLESHEET)),
+            style(children=Markup(STYLESHEET + HIGHLIGHT_STYLESHEET)),
             div(
-                cls="page",
+                cls="page wide" if plan.wide else "page",
                 children=[
                     header(
                         cls="masthead",
-                        children=[p(cls="eyebrow", children=f"Plan · {source_label}"), Markup(f"<h1>{plan.title_html}</h1>"), progress],
+                        children=[Markup(f'<h1 id="{escape(plan.title_anchor)}">{plan.title_html}{title_link}</h1>'), progress],
                     ),
                     outline if plan.headings else div(),
                     article(cls="plan", children=plan.body),
                 ],
             ),
+            script(attrs={"src": MERMAID, "integrity": MERMAID_INTEGRITY, "crossorigin": "anonymous"}) if plan.has_mermaid else None,
+            script(children=Markup(DIAGRAM_SCRIPT)) if plan.has_diagrams else None,
         ]
     )
+
+
+def overwrite_refusal(out: Path, existing: str | None) -> str | None:
+    """
+    Why writing a page to `out` is refused, or `None` when it may go ahead.
+
+    `existing` is the text already at `out`, `None` when nothing is there. Only an `.html` path is
+    written, and an existing file only when it carries the `GENERATOR` mark.
+    """
+    if out.suffix != ".html":
+        return f"{out} is not an .html path"
+    if existing is not None and GENERATOR not in existing:
+        return f"{out} exists and is not a page plan-artifact wrote, so it is not overwritten"
+    return None
+
+
+def raises(call: Callable[[], object]) -> BaseException | None:
+    """The exception `call` raises, or `None`, so a self-test can compare it like any other value."""
+    try:
+        call()
+    except Exception as error:
+        return error
+    return None
 
 
 def selftest() -> int:
@@ -326,6 +873,8 @@ Artifact: https://claude.ai/code/artifact/abc
 
 ### Detail on `Query` and [links](https://example.com)
 
+#### Fine print
+
 ```mermaid
 graph TD; A-->B
 ```
@@ -339,25 +888,212 @@ x = "<b>"
 </svg>
 """
     plan = parse_plan(source)
-    html = page(plan, "plans/ship.md")
+    html = page(plan, "0123abcd")
     checks: list[tuple[str, object, object]] = [
         ("title from the first # heading, as plain text", plan.title, "Ship the thing"),
         (
-            "outline from ## and ###",
+            "outline from ## and ###, not deeper",
             [(h.level, h.anchor) for h in plan.headings],
             [(2, "steps"), (3, "detail-on-query-and-links")],
         ),
+        (
+            "a heading carries a permalink to its own anchor",
+            '<h2 id="steps">Steps<a class="header-anchor" href="#steps" aria-label="Link to this section">#</a></h2>' in plan.body,
+            True,
+        ),
+        ("a heading below the outline is still anchored", '<h4 id="fine-print">Fine print<a class="header-anchor" href="#fine-print"' in plan.body, True),
+        ("outline labels carry no permalink", "header-anchor" in html.partition("<nav")[2].partition("</nav>")[0], False),
         ("code in a heading is code in the outline", '<code>Query</code> and links</a>' in html, True),
         ("a heading's backticks never reach the page", "`" in html.partition("<article")[0], False),
-        ("code in the title is code in the masthead", "<h1>Ship the <code>thing</code></h1>" in html, True),
+        ("code in the title is code in the masthead", '<h1 id="ship-the-thing">Ship the <code>thing</code><a ' in html, True),
         ("tasks counted, either x case", (plan.tasks_done, plan.tasks_total), (2, 3)),
-        ("the Artifact line is dropped", "claude.ai/code/artifact" in html, False),
+        ("the Artifact line is dropped as text", "Artifact:" in html, False),
+        ("the artifact url never reaches the page", "claude.ai/code/artifact/abc" in html, False),
+        (
+            "the title is anchored by its slug and links to itself",
+            '<h1 id="ship-the-thing">Ship the <code>thing</code><a class="header-anchor" href="#ship-the-thing"' in html,
+            True,
+        ),
+        (
+            "the outline leads with the title's anchor",
+            html.partition("<ol>")[2].startswith('<li><a href="#ship-the-thing">Ship the <code>thing</code></a></li>'),
+            True,
+        ),
+        ("the title comes first on the page", html.partition('<header class="masthead">')[2].startswith("<h1 "), True),
+        (
+            "a section slugging like the title is deduplicated against it",
+            parse_plan("# Same\n\n## Same\n").headings[0].anchor,
+            "same-1",
+        ),
+        (
+            "a plan with no title is anchored as Plan, deduplicated too",
+            ((untitled := parse_plan("## Plan\n")).title_anchor, untitled.headings[0].anchor),
+            ("plan", "plan-1"),
+        ),
         ("the title is not repeated in the body", plan.body.count("Ship the"), 0),
-        ("mermaid becomes a pre the viewer draws", '<pre class="mermaid">graph TD; A--&gt;B\n</pre>' in plan.body, True),
-        ("other code stays code, escaped", "&lt;b&gt;" in plan.body, True),
+        (
+            "mermaid becomes a diagram the page draws, not one the viewer shrinks",
+            ('<div class="diagram"><pre class="diagram-source"><code>graph TD; A--&gt;B\n</code></pre></div>' in plan.body, 'class="mermaid"' in plan.body),
+            (True, False),
+        ),
+        ("a plan with a diagram loads the pinned mermaid build", f'src="{MERMAID}" integrity="{MERMAID_INTEGRITY}"' in html, True),
+        ("a plan without one loads no script", "<script" in page(parse_plan("# X\n\n```python\nx = 1\n```\n"), "0123abcd"), False),
+        (
+            "an svg starting a line becomes a diagram already in its view",
+            '<div class="diagram"><div class="diagram-view"><svg viewBox="0 0 10 10">' in plan.body,
+            True,
+        ),
+        (
+            "a plan whose only diagram is an svg loads the diagram script but not mermaid",
+            ((svg_only := page(parse_plan('<svg viewBox="0 0 9 9">\n</svg>\n'), "0123abcd")).count("<script"), MERMAID in svg_only),
+            (1, False),
+        ),
+        (
+            "an svg inside a figure is left to the figure, and loads nothing",
+            (
+                'class="diagram"' in (figured := parse_plan('<figure class="net">\n<svg viewBox="0 0 9 9">\n</svg>\n</figure>\n')).body,
+                figured.has_diagrams,
+            ),
+            (False, False),
+        ),
+        (
+            "a figure opts its svg in with a diagram div",
+            parse_plan('<figure>\n<div class="diagram">\n<svg viewBox="0 0 9 9">\n</svg>\n</div>\n</figure>\n').has_diagrams,
+            True,
+        ),
+        ("a class merely containing diagram does not", parse_plan('<figure>\n<div class="diagram-key">\n</div>\n</figure>\n').has_diagrams, False),
+        (
+            "an svg mid-paragraph is not a diagram",
+            parse_plan('an icon <svg viewBox="0 0 1 1"></svg> here\n').has_diagrams,
+            False,
+        ),
+        ("a known language is highlighted", '<pre class="highlight"><code class="language-python"><span class="n">x</span>' in plan.body, True),
+        ("highlighted code stays escaped", "&lt;b&gt;" in plan.body, True),
+        (
+            "an unknown language is plain code in the same box, escaped",
+            parse_plan("```nosuchlang\n<b>\n```\n").body,
+            '<pre class="highlight"><code class="language-nosuchlang">&lt;b&gt;\n</code></pre>\n',
+        ),
+        ("a bare fence is plain code with no language class", parse_plan("```\nx\n```\n").body, '<pre class="highlight"><code>x\n</code></pre>\n'),
+        ("the github-dark token styles are scoped to the plan", ".plan .highlight .k { color: #FF7B72 }" in html, True),
         ("raw svg passes through", '<rect width="10" height="10" fill="var(--accent)"/>' in plan.body, True),
         ("the page leads with its title", html.startswith("<title>Ship the thing</title>"), True),
         ("the progress chip shows", "2 of 3 done" in html, True),
+        ("a plan without wide tables keeps the narrow page", plan.wide, False),
+        ("a five-column table widens the page", parse_plan("| a | b | c | d | e |\n|-|-|-|-|-|\n| 1 | 2 | 3 | 4 | 5 |\n").wide, True),
+        ("a four-column table does not", parse_plan("| a | b | c | d |\n|-|-|-|-|\n| 1 | 2 | 3 | 4 |\n").wide, False),
+        ("a wide figure widens the page", parse_plan('<figure class="map wide">\n<svg viewBox="0 0 9 9"></svg>\n</figure>\n').wide, True),
+        ("a figure that isn't wide does not", parse_plan("<figure>\n<svg viewBox=\"0 0 9 9\"></svg>\n</figure>\n").wide, False),
+        (
+            "an svg with blank lines inside stays one raw block",
+            ("<p>" in (spaced := parse_plan("<svg viewBox=\"0 0 9 9\">\n<rect/>\n\n<text>after</text>\n</svg>\n").body), "<text>after</text>\n</svg>" in spaced),
+            (False, True),
+        ),
+        (
+            "a figure's style and script pass through whole, blank lines and all",
+            (
+                (scripted := parse_plan("<figure>\n<style>\n.a { color: red; }\n\n.b { color: blue; }\n</style>\n\n<script>\nlet x = 1;\n\nx += 1;\n</script>\n</figure>\n\nAfter.\n").body).count("<p>"),
+                ".b { color: blue; }\n</style>\n<script>\nlet x = 1;\nx += 1;\n</script>\n</figure>" in scripted,
+                "<p>After.</p>" in scripted,
+            ),
+            (1, True, True),
+        ),
+        (
+            "nested svg and figure close the block only at the outer closing tag",
+            "<p>" in parse_plan("<figure>\n<svg>\n<svg>\n</svg>\n\ninner words\n</svg>\n\nmore words\n</figure>\n").body,
+            False,
+        ),
+        (
+            "blank lines in a code fence showing an svg are kept",
+            "&lt;svg&gt;\n\n&lt;/svg&gt;" in parse_plan("```\n<svg>\n\n</svg>\n```\n").body,
+            True,
+        ),
+        (
+            "a fence line with an info string does not close a fence",
+            (
+                "&lt;svg&gt;\n\n&lt;/svg&gt;" in (refenced := parse_plan("```\n```python\n<svg>\n\n</svg>\n```\n\n<svg>\n<rect/>\n\n<text>x</text>\n</svg>\n").body),
+                "<p>" in refenced,
+            ),
+            (True, False),
+        ),
+        (
+            "a self-closing svg leaves the rest of the plan to markdown",
+            ("<h2" in (closed := parse_plan('<svg viewBox="0 0 1 1"/>\n\n## Next\n\none\n\ntwo\n').body), closed.count("<p>")),
+            (True, 2),
+        ),
+        ("a custom element named like svg opens nothing", parse_plan("<svg-icon>\n</svg-icon>\n\none\n\ntwo\n").body.count("<p>"), 2),
+        (
+            "a figure opened with a blank line holds markdown, a mermaid fence included",
+            (
+                '<div class="diagram">' in (marked := parse_plan('<figure class="wide">\n\n```mermaid\ngraph TD; A-->B\n```\n\n</figure>\n')).body,
+                marked.wide,
+                marked.has_diagrams,
+            ),
+            (True, True, True),
+        ),
+        ("a wide class in single quotes widens the page", parse_plan("<figure class='wide'>\n</figure>\n").wide, True),
+        ("a class merely containing wide does not", parse_plan('<figure class="not-wide">\n</figure>\n').wide, False),
+        (
+            "an element never closed is an error",
+            isinstance(raises(lambda: parse_plan("<figure>\n<svg>\n</svg>\n\nmore\n")), ValueError),
+            True,
+        ),
+        (
+            "an svg mid-paragraph is left to markdown",
+            parse_plan("an icon <svg viewBox=\"0 0 1 1\"></svg> here\n\nnext\n").body.count("<p>"),
+            2,
+        ),
+        ("a list without boxes counts no tasks", parse_plan("- one\n- two\n").tasks_total, 0),
+        ("a bare url becomes a link", '<a href="https://example.com/x">' in parse_plan("see https://example.com/x\n").body, True),
+        (
+            "an alert gets its tone class and title",
+            '<div class="markdown-alert markdown-alert-warning">\n<p class="markdown-alert-title">Warning</p>' in parse_plan("> [!WARNING]\n> careful\n").body,
+            True,
+        ),
+        (
+            "a footnote links to its note, which renders at the end",
+            ('href="#fn1"' in (footnoted := parse_plan("claim[^1]\n\n[^1]: the source\n").body), '<li id="fn1"' in footnoted, "the source" in footnoted),
+            (True, True, True),
+        ),
+        (
+            "markdown inside details renders",
+            "<strong>folded</strong>" in parse_plan("<details><summary>more</summary>\n\n**folded**\n\n</details>\n").body,
+            True,
+        ),
+        ("the page carries the generator mark", GENERATOR in html, True),
+        ("the page carries its source mark", '<meta name="plan-source" content="0123abcd">' in html, True),
+        ("the source mark doesn't spell out the path", "/home/me/plans" in source_mark(Path("/home/me/plans/x.md"), "# X\n"), False),
+        (
+            "the source mark covers the path",
+            source_mark(Path("/a/x.md"), "# X\n") == source_mark(Path("/b/x.md"), "# X\n"),
+            False,
+        ),
+        (
+            "the source mark covers the text",
+            source_mark(Path("/a/x.md"), "# X\n\nOne.\n") == source_mark(Path("/a/x.md"), "# X\n\nTwo.\n"),
+            False,
+        ),
+        (
+            "the source mark ignores adding the Artifact line",
+            source_mark(Path("/a/x.md"), "# X\n\nOne.\n")
+            == source_mark(Path("/a/x.md"), "# X\n\nArtifact: https://claude.ai/code/artifact/abc\n\nOne.\n"),
+            True,
+        ),
+        (
+            "the source mark still sees a blank line that separates",
+            source_mark(Path("/a/x.md"), "# X\nOne.\n") == source_mark(Path("/a/x.md"), "# X\n\nOne.\n"),
+            False,
+        ),
+        ("the page marks the artifact it belongs to", f'<meta name="plan-page" content="{page_mark("https://claude.ai/code/artifact/abc")}">' in html, True),
+        ("a plan with no Artifact line marks no page", 'name="plan-page"' in page(parse_plan("# X\n\nOne.\n"), "0123abcd"), False),
+        ("a new .html path is written", overwrite_refusal(Path("/tmp/new.html"), None), None),
+        ("a page this script wrote is overwritten", overwrite_refusal(Path("/tmp/old.html"), html), None),
+        ("a path that isn't .html is refused", overwrite_refusal(Path("/home/me/.zshrc"), None) is not None, True),
+        (
+            "an existing .html file from elsewhere is refused",
+            overwrite_refusal(Path("/tmp/index.html"), "<title>Someone else's page</title>") is not None,
+            True,
+        ),
     ]
     fails = 0
     for description, got, want in checks:
@@ -369,18 +1105,36 @@ x = "<b>"
     return fails
 
 
+# CLAUDE_HOOK_SELFTEST: set this env var to run the embedded self-tests. This marker line is how
+# `claude-hook-selftests` discovers participating scripts, so it has to start at column 0; run
+# these with `CLAUDE_HOOK_SELFTEST=1 plan-artifact`.
 def main() -> int:
     """Read the plan, write the page, print where it went."""
-    # CLAUDE_HOOK_SELFTEST: set this env var to run the embedded self-tests. This marker line is how
-    # `claude-hook-selftests` discovers participating scripts; run these with
-    # `CLAUDE_HOOK_SELFTEST=1 plan-artifact`.
     if os.environ.get("CLAUDE_HOOK_SELFTEST"):
         return selftest()
-    if len(sys.argv) != 3:
-        print("usage: plan-artifact <plan.md> <out.html>", file=sys.stderr)
-        return 2
-    source, out = Path(sys.argv[1]), Path(sys.argv[2])
-    out.write_text(page(parse_plan(source.read_text()), source.name))
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("plan", type=Path, help="the plan's markdown file")
+    parser.add_argument("out", type=Path, nargs="?", help="where to write the page's HTML")
+    parser.add_argument("--mark", action="store_true", help="print the plan's plan-source mark instead of writing a page")
+    args = parser.parse_args()
+    source, out = args.plan, args.out
+    if args.mark:
+        print(source_mark(plan_path(source), source.read_text()))
+        return 0
+    if out is None:
+        parser.error("the page's output path is required")
+    try:
+        existing: str | None = out.read_text(errors="replace")
+    except FileNotFoundError:
+        existing = None
+    if reason := overwrite_refusal(out, existing):
+        parser.error(reason)
+    text = source.read_text()
+    try:
+        plan = parse_plan(text)
+    except ValueError as error:
+        parser.error(f"{source}: {error}")
+    out.write_text(page(plan, source_mark(plan_path(source), text)))
     print(out)
     return 0
 

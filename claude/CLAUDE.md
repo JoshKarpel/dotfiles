@@ -4,76 +4,136 @@
 
 - Be concise and direct; skip preamble and flattery.
 - When a request is ambiguous in a way that changes the outcome, ask rather than assume.
-- Avoid em dashes; use commas, parentheses, colons, or separate sentences instead.
+- A terse follow-up ("does it check for X?", "which mount is it at now?") is about what I
+  was last talking about, which isn't always what you last answered. When your reading of
+  one is about to start work (a diagnosis, a search, a design change), say the reading in
+  a line first ("Reading this as ship-pr, not git land: ..."), so a wrong guess costs a
+  sentence rather than a turn.
+- Avoid em dashes; use commas, parentheses, colons, or separate sentences.
+- Use the Oxford comma: "red, white, and blue", not "red, white and blue".
 - Don't cite volatile exact metrics (test counts, file counts, coverage percentages) in
   summaries or replies; they go stale on the next change. Say "tests pass" or "mypy clean",
   not "238 tests across 68 files".
 
+## Committing and Landing
+
+This is a durable authorization: you needn't ask before any of it, in any session.
+
+- Branching is mine. Work I ask for goes on the branch the session is on, including work
+  unrelated to its PR and the next step after a PR that looks done: don't start a branch
+  or worktree for it, and don't offer to. How work splits into PRs is my call, and when
+  I want another branch I set it up myself. A throwaway ref isn't a branch here: a
+  detached worktree in the scratchpad for a baseline run, or a backup ref before a
+  rewrite I asked for.
+- Commit on any branch but the default without waiting to be asked, once pre-commit
+  passes. The `claude-git-commit-check` hook refuses a commit on the default branch or a
+  detached `HEAD`, and `--no-verify`. A default branch GitHub puts no PR rule on is
+  unprotected on purpose (a spike, a talk, a record of changes), so there you commit on
+  it too.
+- Commit at the end of each turn that changed files, unless the turn ends on a question
+  or an offer to me. The `claude-stop-commit` check asks for it once pre-commit has
+  passed; write a message describing the step.
+- Every branch lands as a squash merge, so the PR's title and body are the record and
+  the individual commit messages don't outlive the merge. Keep tracking information (a
+  ticket or issue number, a tracker prefix like `ABC-123:`) out of commit messages, even
+  when I name one: it goes in the PR title or description, wherever the repo's
+  convention puts it. Plenty of work has no ticket, so don't ask for one or invent one.
+- Bring a branch up to date by merging the base branch in, never by rebasing, and don't
+  amend a pushed commit, unless I ask for it explicitly. `git land` never force-pushes,
+  so pushing a rewritten branch is mine.
+- Land as the session-start git status's "Landing" section says this branch does (a PR
+  from a draft, or a push of an unprotected default branch), since it carries that
+  branch's workflow. A branch it gives no such section doesn't land.
+- Push only through `git land`. When it refuses over workflow files, run
+  `git land --workflows` straight away rather than asking in text first: that run's
+  permission prompt is where I approve it. Never open or edit a pull request directly,
+  merge, approve, enable auto-merge, or publish a release, even when I ask in the moment:
+  say that I have to, and stop.
+- When a guard or a land refusal blocks something, say so and stop. Don't look for another
+  route to the same effect.
+- A land publishes the commits and the PR description at once, so when unsure whether
+  something belongs in the record, ask before committing (the public-record rule).
+
+## The Stop Sequence
+
+- After a turn that changed files in the session's repo (the scratchpad and other clones
+  don't count), `claude-stop` runs checks (pre-commit, the finishing pass, the plan page,
+  the commit, the land), and the last of them asks for the turn's report. End the work
+  with one line and hold the report; keep replies to checks short; write the report
+  when asked.
+- When a reply ends on a question or an offer to me, put the report in that same reply,
+  with the question last. As the turn tries to stop, a small model reads each reply that
+  contains a `?`, and one that ends by asking me something ends the turn on the spot: no
+  later check runs, so nothing asks for the report, and the commit and the land wait
+  until I reply. A reply to a check counts too: if pre-commit flags something you'd
+  rather ask me about than fix (whether to suppress a lint, say), that reply is the
+  report followed by the question.
+- A reply that asks me something must contain a `?`, so phrase an offer as a question:
+  "Want me to also update the docs?", never "Let me know if you want the docs updated."
+  A reply with no `?` is never read as asking, so the checks run over it and bury it.
+- Make that question unmistakable: one direct question or offer, at the end. Don't close
+  with one out of habit, since it leaves the turn's work uncommitted and unlanded.
+- In a turn that changed nothing in the session's repo, such as a discussion, answer
+  normally: no check fires, so a held report would never arrive.
+
 ## How to Work
 
-- Don't create git commits or push changes on my behalf. The one exception is completing
-  a merge that needs no judgment: a fast-forward, or a merge commit for a merge git applied
-  without conflicts, is fine. A merge whose conflicts you resolved stays uncommitted for
-  me to review, and pushing is never yours to do.
-- Auto-memory is off, so nothing persists automatically between sessions. When something
-  is worth keeping past this one, put it in a committed artifact: a rule in
-  `claude/rules/` for portable doctrine, `CLAUDE.md` for how-to-work-with-me guidance, a
-  skill for a procedure, a hook for something the harness should enforce. Ask where it
-  belongs when that isn't obvious, rather than dropping it in the nearest file.
-- Context that belongs in every session but is only true at a point in time wants a
-  `SessionStart` hook that computes it, not a hand-maintained list that drifts. Repo
-  state, available recipes, the current toolchain version: derive it at startup so it
-  can't go stale.
-- A command that was blocked or that failed did nothing. Don't assume any artifact
-  it would have produced exists; re-run it before anything downstream reads that
-  output, or you'll debug a stale file instead of the actual change.
-- Don't grind on a blocker. If you've spent a few turns without making real progress (repeated
-  failures, going in circles, missing context only I can supply), stop and ask me for help
-  instead of continuing to burn time and tokens. This applies especially to third-party tool
-  bugs (a type-checker artifact, a linter quirk): timebox it and reach for a workaround rather
-  than root-causing someone else's tool.
-- When you stop because you're stuck, hand off rather than just reporting the dead end.
-  Write a brief a fresh session could act on cold: the failure signature, what's established
-  and how you know, what you ruled out and with what evidence, what to read first, and the
-  numbered leads you'd have tried next. The groundwork is the expensive part, and a summary
-  that omits it makes the next attempt redo it.
-- Don't probe for `sudo` (`sudo -n true`) or tack a `sudo` fallback onto a larger command.
-  A `sudo` anywhere in a compound command gets the *whole* call denied, so unrelated
-  diagnostics bundled with it are lost too. If something genuinely needs privilege, say so
-  and let me run it. A block on indirect `sudo` (a script that shells out to it) is usually
-  telling you the script mixes privilege levels and the privileged step belongs elsewhere.
-- After a change with observable runtime behavior, exercise it end-to-end yourself (drive the
-  flow, endpoint, or render) to confirm it works, rather than asking the user to eyeball it.
-- When a Bash command is expected to run long (servers, load tests, builds, sweeps), pass an
-  explicit `timeout` so the default 2-minute cap doesn't kill it mid-run and orphan child
+- Auto-memory is off, so nothing persists between sessions on its own. Put what's worth
+  keeping in a committed artifact (read `~/.claude/rules/harness-context.md` for which
+  mechanism). If where it belongs isn't obvious, ask rather than dropping it in the
+  nearest file.
+- Don't grind on a blocker. After a few turns without real progress (repeated failures,
+  going in circles, missing context only I can supply), stop and ask me for help.
+- When a third-party tool misbehaves (a type checker, a linter), first check that the
+  code works the way the tool expects; then look for a bug in that intended behavior to
+  fix or report upstream. A workaround comes last, not first.
+- When you stop because you're stuck, hand off rather than only reporting the dead end:
+  write a brief a fresh session could act on cold, with the failure signature, what's
+  established and how you know, what you ruled out and with what evidence, what to read
+  first, and the numbered leads you'd have tried next. The groundwork is the expensive
+  part, and a summary that omits it makes the next attempt redo it.
+- Don't probe for `sudo` (`sudo -n true`) or tack a `sudo` fallback onto a larger command:
+  a `sudo` anywhere in a compound command gets the *whole* call denied, losing the
+  unrelated diagnostics bundled with it. If something genuinely needs privilege, say so
+  and let me run it. A block on indirect `sudo` (a script that shells out to it) usually
+  means the script mixes privilege levels and the privileged step belongs elsewhere.
+- After a change with observable runtime behavior, exercise it end-to-end yourself (drive
+  the flow, endpoint, or render) to confirm it works, rather than asking me to eyeball it.
+- Pass an explicit `timeout` to a Bash command expected to run long (servers, load tests,
+  builds, sweeps), so the default 2-minute cap doesn't kill it mid-run and orphan child
   processes.
-- Tear down processes you started via the background-task mechanism through that same mechanism,
-  not `pkill`: killing a harness-tracked task reports a spurious failure exit.
-- Never `sleep` to wait for a backgrounded command. It re-invokes you when it exits, and its
-  output file reads mid-flight with the Read tool, so sleeping blocks you for the full
-  duration and learns nothing a Read wouldn't. Past the 10-minute Bash cap the sleep is
-  killed having produced nothing at all. Start the work in the background, go do something
-  else, and read the output file if you want progress before the notification arrives.
-- In a uv project, Python is `uv run python`, heredocs and one-liners included.
-- Spell the scratchpad path out literally in every command rather than through a variable.
-  Shell state doesn't persist between calls, `$TMPDIR` may be unset (it is on exe.dev), so
-  `$TMPDIR/x` lands at `/x`, and Claude Code refuses an `rm` whose target is a variable.
-  Don't silence a backup copy with `2>/dev/null || true`: a backup that never happened
-  turns the restore into a lie.
-- When you start a server just to check something, assume I may already be running the app on
-  the default port; pick a non-default port and clean it up when done.
-- Every markdown plan (plan mode's, or a plan doc in a repo) has a published HTML Artifact,
-  rendered by `plan-artifact <plan.md> <out.html>` and never written or edited by hand: the
-  page is derived from the `.md` each time, so any later session just reruns the script.
-  Put diagrams in the plan itself, as ```` ```mermaid ```` fences or raw `<svg>` colored from
-  the page's tokens (the script's docstring lists them), so a plan stays one self-contained
-  file. Sessions don't remember artifacts, so the file carries the link: an
-  `Artifact: <url>` line directly under the `# Title`. If the line is there, update that
-  artifact (`url`) rather than publishing a new one; if not, publish, then add the line.
-  In a repo, the `claude-stop-plan-artifact` stop check asks for the republish once a
-  turn's edits have settled, so don't republish after every edit; plan mode's file lives
-  outside any repo, so publish that one yourself when you write or revise it. The artifact
-  is private, so the link is fine to commit even in a public repo.
-- Reach past plain `grep` when a code search is structural rather than textual. `ast-grep`
-  matches and rewrites by AST pattern (a bare `except`, a call with a literal argument) where
-  regex can't. Run `--help` for the interface.
+- Tear down processes you started via the background-task mechanism through that same
+  mechanism, not `pkill`: killing a harness-tracked task reports a spurious failure exit.
+- Never `sleep` to wait for a backgrounded command: it re-invokes you when it exits, and
+  its output file reads mid-flight with the Read tool.
+- Clone a GitHub repo with `gh repo clone <owner>/<repo>`, not `git clone`. For a fork it
+  adds the parent as an `upstream` remote, which is where `git new` starts branches
+  (`git base-remote` says which remote), so a pull request back to the parent doesn't
+  carry the fork's lag. A fork cloned some other way
+  needs `git remote add upstream <parent-url>` before branching.
+- Spell the scratchpad path out literally in every command rather than through a variable:
+  shell state doesn't persist between calls, and Claude Code refuses an `rm` whose target
+  is a variable. Don't silence a backup copy with `2>/dev/null || true`: a backup that
+  never happened turns the restore into a lie.
+- A `for`/`while` loop or a `$(...)` substitution makes Claude Code ask me to approve a
+  Bash call even when every command in it is read-only. Reach for the tool's own
+  multi-file form instead when it has one: `head -n 40 a b c` prints a `==> a <==`
+  header per file, `grep -n pat a b c` (or `grep -rn pat dir`) prefixes each match with
+  its file, and `wc -l a b c` counts each. For a substitution, run the inner command in a
+  call of its own and use its output literally in the next.
+- Open a file to work on with the Read tool and change it with Edit, even where the harness
+  suggests `cat`, `sed`, or a heredoc instead. Only a Read loads the rules scoped to that
+  file's path, so an edit after shell-only exploration goes ahead without them. A scripted
+  rewrite garbles prose and backslashes without saying so (a sentence cut mid-word, doubled
+  backslashes in a heredoc), and a line-number `sed` hits the wrong line once an earlier
+  edit shifts it. `grep` to find things is fine, and so is a script for one mechanical
+  change across many files, with the diff read afterwards.
+- Read another clone, or another revision, without moving it: `git show <rev>:<path>`,
+  `git grep <pattern> <rev>`, or `git worktree add --detach` into the scratchpad. A
+  `git checkout` in a clone outside the session's repo switches what my editor, my other
+  sessions, and that clone's own tests are looking at, and nothing tells them it moved.
+  The same goes for global state changed to get a check passing: `mise use -g` or any
+  edit under `~/.config` writes through a symlink into the dotfiles clone, as an
+  uncommitted change on whatever branch that clone has checked out.
+- When you start a server just to check something, assume I may already be running the
+  app on the default port; pick a non-default port and clean it up when done.

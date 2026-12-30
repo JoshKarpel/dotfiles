@@ -36,9 +36,15 @@ web_client {
 // functional), and one started by `za` hands on whatever the first client's
 // terminal was, which may have no terminfo entry on this box. Only a CLI client
 // applies this to the server it spawns; `zellij web` does not, so
-// zellij-web.service in install.sh pins the same value itself.
+// zellij-web.service in install.sh pins the same values itself.
+//
+// FORCE_HYPERLINK says the same thing about OSC 8 links, which zellij forwards to
+// the outer terminal and its web client both. Claude Code decides whether to keep
+// the links in its status line from TERM_PROGRAM and the like, none of which
+// zellij sets, so without it the branch's link to its PR is dropped.
 env {
     TERM "xterm-256color"
+    FORCE_HYPERLINK "1"
 }
 
 // No `post_command_discovery_hook "true"`, though it would stop resurrection
@@ -65,9 +71,9 @@ keybinds {
     // status bar advertises.
     //
     // Two of these letters are defaults in their own right, Alt+n for NewPane
-    // and Alt+p for TogglePaneInGroup, and taking them gives those up. Both
-    // still have a route through pane mode, `Ctrl+p n` and `Ctrl+p` then the
-    // group keys.
+    // and Alt+p for TogglePaneInGroup, and taking them gives those up. NewPane
+    // still has a route through pane mode, `Ctrl+p n`; pane grouping is off
+    // altogether (see the Alt+Shift+p unbind below).
     shared_except "tab" "locked" {
         bind "Alt t" { SwitchToMode "Tab"; }
     }
@@ -108,6 +114,13 @@ keybinds {
     // client sees it.
     shared_except "locked" {
         bind "Alt V" { ToggleFocusNoUiFullscreen; }
+    }
+
+    // ToggleGroupMarking. Pane grouping (multiple select) is too easy to start
+    // by accident, so it has no trigger left: Alt+p is taken above, and
+    // Alt+click in mousebinds below.
+    shared_except "locked" {
+        unbind "Alt P"
     }
 
     // Tab picker; bin/pick-tab says which keys do what. Alt rather
@@ -167,5 +180,14 @@ keybinds {
             }
             SwitchToMode "normal"
         }
+    }
+}
+
+mousebinds {
+    // Alt+click adds a pane to the group by default, and Alt is often still
+    // down from an Alt chord. Click makes it act like a plain click, where an
+    // unbind would send it to the program in the pane.
+    shared {
+        bind "Alt Left" { Click; }
     }
 }

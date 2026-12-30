@@ -1,5 +1,6 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "cleanupPeriodDays": 36500,
   "env": {
     "CLAUDE_CODE_NO_FLICKER": "1",
     "CLAUDE_CODE_SHELL_PREFIX": "claude-shell",
@@ -8,10 +9,10 @@
   },
   "attribution": {
     "commit": "",
-    "pr": ""
+    "pr": "",
+    "sessionUrl": false
   },
   "includeGitInstructions": false,
-  "cleanupPeriodDays": 36500,
   "permissions": {
     "allow": [
       "WebSearch",
@@ -71,6 +72,7 @@
       "WebFetch(domain:www.without.help)",
       "Edit(//tmp/**)",
       "Read(//tmp/**)",
+      "Read(~/.aws/config)",
       "Bash(ls *)",
       "Bash(find *)",
       "Bash(which *)",
@@ -86,6 +88,7 @@
       "Bash(rg *)",
       "Bash(tree *)",
       "Bash(ast-grep *)",
+      "Bash(plan-artifact *)",
       "Bash(strings *)",
       "Bash(md5 *)",
       "Bash(md5sum *)",
@@ -100,21 +103,43 @@
       "Bash(git status *)",
       "Bash(git diff *)",
       "Bash(git log *)",
-      "Bash(git branch*)",
+      "Bash(git branch)",
+      "Bash(git branch --list*)",
+      "Bash(git branch -a*)",
+      "Bash(git branch -r*)",
+      "Bash(git branch -v*)",
+      "Bash(git branch --show-current*)",
+      "Bash(git branch --contains*)",
+      "Bash(git branch --merged*)",
+      "Bash(git branch --no-merged*)",
       "Bash(git show*)",
-      "Bash(git stash*)",
+      "Bash(git stash list*)",
+      "Bash(git stash show*)",
       "Bash(git --no-pager status*)",
       "Bash(git --no-pager diff*)",
       "Bash(git --no-pager log*)",
-      "Bash(git --no-pager branch*)",
+      "Bash(git --no-pager branch)",
+      "Bash(git --no-pager branch --list*)",
+      "Bash(git --no-pager branch -a*)",
+      "Bash(git --no-pager branch -r*)",
+      "Bash(git --no-pager branch -v*)",
+      "Bash(git --no-pager branch --show-current*)",
+      "Bash(git --no-pager branch --contains*)",
+      "Bash(git --no-pager branch --merged*)",
+      "Bash(git --no-pager branch --no-merged*)",
       "Bash(git --no-pager show*)",
       "Bash(git --no-pager stash list*)",
       "Bash(git rev-parse *)",
+      "Bash(git --version)",
       "Bash(git remote*)",
       "Bash(git fetch*)",
       "Bash(git add *)",
       "Bash(git mv *)",
       "Bash(git rm *)",
+      "Bash(git commit *)",
+      "Bash(pre-commit-autofix)",
+      "Bash(pre-commit-autofix *)",
+      "Edit(~/.local/state/git-land/**)",
       "Bash(gh repo list *)",
       "Bash(gh repo view *)",
       "Bash(gh repo clone *)",
@@ -132,15 +157,32 @@
       "Bash(gh label list *)",
       "Bash(gh search *)",
       "Bash(gh status *)",
-      "Bash(gh run *)",
-      "Bash(uv run *)",
+      "Bash(gh run list *)",
+      "Bash(gh run view *)",
+      "Bash(gh run watch *)",
+      "Bash(uv run pytest *)",
+      "Bash(uv run mypy *)",
+      "Bash(uv run ruff *)",
+      "Bash(uv run pre-commit run*)",
+      "Bash(uv run pre-commit validate-config *)",
+      "Bash(uv run pre-commit validate-manifest *)",
+      "Bash(uv run pre-commit gc)",
+      "Bash(uv run pre-commit help *)",
+      "Bash(uv run pre-commit --version)",
       "Bash(uv sync *)",
       "Bash(uv tree *)",
+      "Bash(uv --version)",
+      "Bash(uv pip show *)",
+      "Bash(uv pip list *)",
+      "Bash(uv python list *)",
       "Bash(uvx symbex *)",
+      "Bash(ruff *)",
+      "Bash(claude-wait-checks)",
+      "Bash(claude-wait-checks *)",
       "Bash(mise ls*)",
       "Bash(mise list*)",
-      "Bash(mise ls-remote*)",
       "Bash(mise --version)",
+      "Bash(claude --version)",
       "Bash(mise doctor*)",
       "Bash(mise env*)",
       "Bash(mise outdated*)",
@@ -148,6 +190,10 @@
       "Bash(mise search*)",
       "Bash(mise config ls*)",
       "Bash(mise which *)",
+      "Bash(mise settings ls*)",
+      "Bash(mise settings get *)",
+      "Bash(mise help*)",
+      "Bash(git check-ignore *)",
       "Bash(zellij --version)",
       "Bash(zellij help *)",
       "Bash(zellij action help *)",
@@ -168,31 +214,152 @@
       "Bash(zellij web --list-tokens*)",
       "Bash(brew list *)",
       "Bash(cp *)",
+      "Bash(count-claude-tokens *)",
       "Bash(sort *)",
       "Bash(uniq *)",
       "Bash(pre-commit run*)",
+      "Bash(pre-commit validate-config *)",
+      "Bash(pre-commit validate-manifest *)",
+      "Bash(pre-commit gc)",
+      "Bash(pre-commit help *)",
+      "Bash(pre-commit --version)",
       "Bash(kubectl get *)",
       "Bash(kubectl describe *)",
       "Bash(kubectl logs *)",
       "Bash(kubectl explain *)",
       "Bash(kubectl api-resources *)",
+      "Bash(kubectl api-versions *)",
+      "Bash(kubectl version *)",
+      "Bash(kubectl cluster-info *)",
+      "Bash(kubectl config get-contexts *)",
+      "Bash(kubectl config current-context *)",
+      "Bash(kubectl config get-clusters *)",
+      "Bash(kubectl config get-users *)",
+      "Bash(kubectl config view *)",
+      "Bash(kubectl top *)",
+      "Bash(kubectl events *)",
+      "Bash(kubectl auth can-i *)",
+      "Bash(kubectl auth whoami *)",
+      "Bash(kubectl rollout status *)",
+      "Bash(kubectl rollout history *)",
+      "Bash(kubectl diff *)",
+      "Bash(argocd version *)",
+      "Bash(argocd context)",
+      "Bash(argocd app list *)",
+      "Bash(argocd app get *)",
+      "Bash(argocd app get-resource *)",
+      "Bash(argocd app history *)",
+      "Bash(argocd app resources *)",
+      "Bash(argocd app manifests *)",
+      "Bash(argocd app diff *)",
+      "Bash(argocd app logs *)",
+      "Bash(argocd app wait *)",
+      "Bash(argocd app actions list *)",
+      "Bash(argocd appset list *)",
+      "Bash(argocd appset get *)",
+      "Bash(argocd proj list *)",
+      "Bash(argocd proj get *)",
+      "Bash(argocd proj role list *)",
+      "Bash(argocd proj role get *)",
+      "Bash(argocd proj windows list *)",
+      "Bash(argocd cluster list *)",
+      "Bash(argocd cluster get *)",
+      "Bash(argocd repo list *)",
+      "Bash(argocd repo get *)",
+      "Bash(argocd repocreds list *)",
+      "Bash(argocd cert list *)",
+      "Bash(argocd gpg list *)",
+      "Bash(argocd gpg get *)",
+      "Bash(argocd account list *)",
+      "Bash(argocd account get *)",
+      "Bash(argocd account get-user-info *)",
+      "Bash(argocd account can-i *)",
       "Bash(helm list*)",
       "Bash(helm status *)",
       "Bash(helm get *)",
       "Bash(helm show *)",
       "Bash(helm lint *)",
       "Bash(dyff *)",
-      "Bash(docker system df *)"
+      "Bash(docker system df *)",
+      "Bash(docker buildx imagetools inspect *)",
+      "Bash(docker image inspect *)",
+      "Bash(docker image ls *)",
+      "Bash(docker image history *)",
+      "Bash(terraform fmt *)",
+      "Bash(terraform version *)",
+      "Bash(terraform validate *)",
+      "Bash(terraform providers)",
+      "Bash(terraform state list *)",
+      "Bash(unzip -l *)",
+      "Bash(zipinfo *)",
+      "Bash(aws --version)",
+      "Bash(aws sts get-caller-identity *)",
+      "Bash(aws sts decode-authorization-message *)",
+      "Bash(aws configure list*)",
+      "Bash(aws s3 ls *)",
+      "Bash(aws s3api head-bucket *)",
+      "Bash(aws s3api head-object *)",
+      "Bash(aws s3api list-*)",
+      "Bash(aws s3api get-bucket-*)",
+      "Bash(aws iam list-*)",
+      "Bash(aws iam get-*)",
+      "Bash(aws iam simulate-principal-policy *)",
+      "Bash(aws ec2 describe-*)",
+      "Bash(aws elbv2 describe-*)",
+      "Bash(aws autoscaling describe-*)",
+      "Bash(aws eks describe-*)",
+      "Bash(aws eks list-*)",
+      "Bash(aws ecr describe-*)",
+      "Bash(aws ecr list-*)",
+      "Bash(aws ecs list-*)",
+      "Bash(aws ecs describe-clusters *)",
+      "Bash(aws ecs describe-services *)",
+      "Bash(aws rds describe-*)",
+      "Bash(aws dynamodb describe-*)",
+      "Bash(aws dynamodb list-*)",
+      "Bash(aws cloudformation describe-*)",
+      "Bash(aws cloudformation list-*)",
+      "Bash(aws cloudformation get-template*)",
+      "Bash(aws logs describe-*)",
+      "Bash(aws cloudwatch describe-*)",
+      "Bash(aws cloudwatch get-metric-*)",
+      "Bash(aws cloudwatch list-metrics *)",
+      "Bash(aws route53 list-*)",
+      "Bash(aws route53 get-*)",
+      "Bash(aws kms list-*)",
+      "Bash(aws kms describe-key *)",
+      "Bash(aws kms get-key-policy *)",
+      "Bash(aws secretsmanager list-secrets *)",
+      "Bash(aws secretsmanager describe-secret *)",
+      "Bash(aws ssm describe-parameters *)",
+      "Bash(aws sqs list-queues *)",
+      "Bash(aws sqs get-queue-attributes *)",
+      "Bash(aws organizations describe-*)",
+      "Bash(aws organizations list-*)",
+      "Bash(aws resourcegroupstaggingapi get-resources *)",
+      "Bash(git land)",
+      "Bash(git land --path)"
     ],
     "deny": [
-      "Bash(git commit*)",
       "Bash(git push*)",
+      "Bash(git-land*)",
+      "Bash(gh pr create*)",
+      "Bash(gh pr edit*)",
+      "Bash(gh pr merge*)",
+      "Bash(gh pr review*)",
+      "Bash(gh release create*)",
+      "Bash(git yeet*)",
+      "Bash(git-yeet*)",
       "Bash(git reset --hard*)",
       "Bash(git checkout .)",
       "Bash(git clean -f*)",
       "Bash(git restore .)",
       "Bash(git branch -D*)",
       "Bash(git branch -d*)",
+      "Bash(git branch --delete*)",
+      "Bash(git --no-pager branch -D*)",
+      "Bash(git --no-pager branch -d*)",
+      "Bash(git --no-pager branch --delete*)",
       "Bash(git remote set*)",
       "Bash(rm -rf ~*)",
       "Bash(rm -fr ~*)",
@@ -203,9 +370,48 @@
       "Read(**/.env*)",
       "Edit(**/.env*)",
       "Bash(*.env*)",
+      "Read(~/.aws/credentials*)",
+      "Bash(*.aws/credentials*)",
+      "Bash(aws * --endpoint-url*)",
+      "Bash(kubectl *--server *)",
+      "Bash(kubectl *--server=*)",
+      "Bash(kubectl -s*)",
+      "Bash(argocd *--server *)",
+      "Bash(argocd *--server=*)",
       "Edit(**/uv.lock)"
     ],
-    "ask": [],
+    "ask": [
+      "Bash(git land --workflows*)",
+      "Bash(aws ec2 describe-instance-attribute *)",
+      "Bash(aws ec2 describe-launch-template-versions *)",
+      "Bash(kubectl * -s*)",
+      "Bash(kubectl * -As*)",
+      "Bash(kubectl * -Rs*)",
+      "Bash(kubectl * -ws*)",
+      "Bash(kubectl * -fs*)",
+      "Bash(kubectl * -ps*)",
+      "Bash(kubectl * -qs*)",
+      "Bash(kubectl *secret*)",
+      "Bash(kubectl *Secret*)",
+      "Bash(kubectl *SECRET*)",
+      "Bash(kubectl *--proxy-url*)",
+      "Bash(kubectl *--raw*)",
+      "Bash(kubectl *--flatten*)",
+      "Bash(kubectl *--kubeconfig*)",
+      "Bash(kubectl *--kuberc*)",
+      "Bash(kubectl *cluster-info *dump*)",
+      "Bash(kubectl *--profile-output*)",
+      "Bash(kubectl get -f*)",
+      "Bash(kubectl get * -f*)",
+      "Bash(kubectl get *--filename*)",
+      "Bash(kubectl get -k*)",
+      "Bash(kubectl get * -k*)",
+      "Bash(kubectl get *--kustomize*)",
+      "Bash(argocd *--config*)",
+      "Bash(argocd *--kubeconfig*)",
+      "Bash(argocd *--local*)",
+      "Bash(argocd *refresh*)"
+    ],
     "defaultMode": "auto"
   },
   "model": "opus[1m]",
@@ -263,7 +469,19 @@
           },
           {
             "type": "command",
+            "command": "claude-avoid-approval-prompts"
+          },
+          {
+            "type": "command",
             "command": "claude-git-dash-c-check"
+          },
+          {
+            "type": "command",
+            "command": "claude-aws-option-order-check"
+          },
+          {
+            "type": "command",
+            "command": "claude-git-other-repo-check"
           },
           {
             "type": "command",
@@ -284,6 +502,19 @@
           {
             "type": "command",
             "command": "claude-sleep-poll-check"
+          },
+          {
+            "type": "command",
+            "command": "claude-git-commit-check"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|MultiEdit|Write|Artifact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "claude-plan-page-check"
           }
         ]
       },
@@ -332,6 +563,10 @@
           {
             "type": "command",
             "command": "claude-tab-status working"
+          },
+          {
+            "type": "command",
+            "command": "claude-prompt-snapshot"
           }
         ]
       }
@@ -346,6 +581,15 @@
           {
             "type": "command",
             "command": "claude-redact-secrets"
+          }
+        ]
+      },
+      {
+        "matcher": "Artifact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "claude-plan-page-published"
           }
         ]
       }
@@ -366,11 +610,27 @@
     "command": "claude-statusline",
     "refreshInterval": 10
   },
-  "enabledPlugins": {
-    "rust-analyzer-lsp@claude-plugins-official": true
-  },
   "feedbackSurveyRate": 0,
   "effortLevel": "high",
+  "modelSettings": {
+    "claude-opus-5-6": {
+      "effortLevel": "high",
+      "autoCompactWindow": "auto"
+    },
+    "claude-opus-5-5": {
+      "effortLevel": "high",
+      "autoCompactWindow": "auto"
+    },
+    "claude-fable-5-2": {
+      "autoCompactWindow": "auto"
+    },
+    "claude-sonnet-5-5": {
+      "autoCompactWindow": "auto"
+    },
+    "claude-haiku-5-5": {
+      "autoCompactWindow": "auto"
+    }
+  },
   "promptSuggestionEnabled": false,
   "askUserQuestionTimeout": "never",
   "voice": {
@@ -384,10 +644,5 @@
   "theme": "dark",
   "autoCompactEnabled": true,
   "remoteControlAtStartup": true,
-  "skipAutoPermissionPrompt": true,
-  "modelSettings": {
-    "claude-opus-5-5": {
-      "effortLevel": "high"
-    }
-  }
+  "skipAutoPermissionPrompt": true
 }
