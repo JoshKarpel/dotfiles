@@ -2,65 +2,61 @@
 
 Artifact: https://claude.ai/code/artifact/d4431357-c7c1-4e11-a65c-5e363f1b72e8
 
-This plan covers what it takes for Codex and pi to run with the same instructions, rules,
-skills, hooks, and guardrails that `claude/` gives Claude Code. It analyzes all three
-harnesses, but implements Codex only. pi is analyzed so the Codex design doesn't close
-doors on it; building pi's side waits on the risks in [pi](#pi). The goal for Codex is as
-close to full parity as the harness allows, with each remaining gap named.
+This plan covers what it takes for Codex and pi to run with the same instructions,
+rules, skills, hooks, and guardrails that `claude/` gives Claude Code,
+including the commit-and-land workflow built on `git land`.
+It analyzes all three harnesses, but implements Codex only.
+pi is analyzed so the Codex design doesn't close doors on it;
+building pi's side waits on the risks in [pi](#pi).
+The goal for Codex is as close to full parity as the harness allows,
+with each remaining gap named.
 
-Versions measured: Claude Code 2.1.310, Codex CLI 0.163.0, pi 1.4.0. Wherever a claim was
-checked against the installed binary rather than the docs, the plan says so.
+Versions: Claude Code 2.1.358, Codex CLI 0.166.0, and pi 1.5.0.
+Codex claims marked _ran_ come from driving the installed binary
+against a mock model server with a throwaway `HOME`.
+Those marked _source_ come from reading
+[Codex at that tag](https://github.com/openai/codex/tree/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856).
+pi claims come from the docs shipped with its binary, and none of them were run.
 
 ## The question
 
 Can one source tree, `claude/`, drive three harnesses with different configuration
-models, without becoming three hand-maintained copies that drift apart? If so, what does
-each piece of Claude config turn into on the other two, and what can't be carried over?
+models, without becoming three hand-maintained copies that drift apart?
+If so, what does each piece of Claude config turn into on the other two,
+and what can't be carried over?
+
+For Codex the answer is yes, and the hardest part is shown to work.
+The unmodified `claude-stop` took a Codex session through the finishing pass,
+the commit, and the report, behind a throwaway shim of about thirty lines (_ran_).
 
 ## What each harness offers
 
 | Capability | Claude Code | Codex | pi |
 |---|---|---|---|
-| Global instructions | `~/.claude/CLAUDE.md` | `~/.codex/AGENTS.md`, or `AGENTS.override.md` instead of it | `~/.pi/agent/` holds one file, the first found of `AGENTS.override.md`, `AGENTS.md`, `CLAUDE.md` |
-| Repo instructions | `CLAUDE.md`; `AGENTS.md` when no `CLAUDE.md` exists (or both, by setting) | `AGENTS.md`; `CLAUDE.md` through `project_doc_fallback_filenames` | One per directory, `AGENTS.md` before `CLAUDE.md` |
-| Rules, path-less | `~/.claude/rules/*.md`, always loaded | None | None |
-| Rules, path-scoped | Loaded on first touch of a matching file | None | None (an extension could add it) |
+| Global instructions | `~/.claude/CLAUDE.md` | `~/.codex/AGENTS.md`, or `AGENTS.override.md` instead of it | `~/.pi/agent/` holds one file: `AGENTS.override.md`, `AGENTS.md`, or `CLAUDE.md` |
+| Repo instructions | `CLAUDE.md` | `AGENTS.md`; `CLAUDE.md` through `project_doc_fallback_filenames` | `AGENTS.md` or `CLAUDE.md`, per directory |
+| Rules, global and per repo | `~/.claude/rules/`, `.claude/rules/` | None | None (an example extension lists a repo's rules) |
 | Skills | `~/.claude/skills` | `~/.agents/skills`, `~/.codex/skills` | `~/.agents/skills`, `~/.pi/agent/skills` |
-| Hooks | Subprocess, JSON on stdin, exit 2 blocks | Subprocess, same payload and exit-2 convention, plus trust-by-hash | No hooks. In-process TypeScript extensions |
-| Permissions | `allow`/`deny` patterns, auto mode | Sandbox, approval policy, `.rules` exec policy, `PermissionRequest` hook | None. Every tool call runs |
-| Command wrapper | `CLAUDE_CODE_SHELL_PREFIX` (whole command as one argument) | Not found | `shellCommandPrefix`, a preamble line, not a wrapper |
-| Output style | `output-styles/`, `--settings` | `developer_instructions`, `model_instructions_file` | `SYSTEM.md`, `APPEND_SYSTEM.md`, `--append-system-prompt` |
-| Status line | Command | Built-in only | Extension |
-
-Verified against the binaries:
-
-- `codex debug prompt-input` renders the exact model-visible prompt without a model call.
-  It shows Codex 0.163 reading `~/.agents/skills` (probed with a throwaway `HOME`),
-  reading a repo's `CLAUDE.md` once `project_doc_fallback_filenames = ["CLAUDE.md"]` is
-  set, and `~/.codex/AGENTS.override.md` hiding exe.dev's `~/.codex/AGENTS.md` entirely.
-- pi's `loadContextFileFromDir` returns the first match from that list, so a directory
-  contributes one file. `~/.pi/agent/` has none today, so pi currently runs with no global
-  instructions at all.
-- pi applies `shellCommandPrefix` as `` `${commandPrefix}\n${command}` ``, so it can't
-  wrap a command the way `claude-shell` does.
-
-The Claude Code docs say it reads `AGENTS.md` only at project level. It does not read a
-user-level `AGENTS.md`, `AGENTS.override.md`, or anything under `.agents/`.
+| Hooks | Subprocess, JSON on stdin, exit 2 blocks | Subprocess, nearly the same payload, exit 2 blocks, trust by hash | None. In-process TypeScript extensions |
+| Permissions | `allow`, `ask`, and `deny` patterns, auto mode | Sandbox, approval policy, `PermissionRequest` hook | None. Every tool call runs |
+| Command wrapper | `CLAUDE_CODE_SHELL_PREFIX` | A `PreToolUse` hook can rewrite the command | `shellPath` names the shell that runs each command |
+| Waking on background work | The harness re-invokes the session | None found | Not looked at |
+| Status line | Command | A choice of built-in items | Extension |
 
 ## Design
 
 ### One source, three kinds of projection
 
-This section assumes `claude/` stays the source of truth, which is open
-([D1](#open-decisions), [D5](#open-decisions)). Each other harness gets a projection of
-it, and every piece of config falls into one of three kinds:
+`claude/` is the source of truth ([decision 1](#decisions)).
+Each other harness gets a projection of it,
+and every piece of config falls into one of three kinds:
 
 - **Link**, where the format is the same: skills.
-- **Generate**, where the knowledge is the same but the notation differs: the instruction
-  bundle, `hooks.json`, the parts of `config.toml` we own. Generated files converge, so a
-  run that changes nothing writes nothing.
-- **Adapt**, where the behavior is the same but the runtime protocol differs: a shim
-  that runs a Claude-dialect hook and translates its output.
+- **Generate**, where the knowledge is the same but the notation differs:
+  the instruction bundle, `hooks.json`, and the parts of `config.toml` we own.
+  Generated files converge, so a run that changes nothing writes nothing.
+- **Adapt**, where the behavior is the same but the runtime protocol differs:
+  a shim that runs a Claude-dialect hook and translates its input and output.
 
 ```mermaid
 flowchart LR
@@ -85,8 +81,9 @@ flowchart LR
   RU -->|path-less into bundle| AO
   SK -->|link| AS
   ST -->|generate| HJ
-  ST -->|generate| CT
+  ST -->|read at run time| APC["agent-permission-check"]
   HJ -->|agent-hook codex| BIN
+  HJ --> APC
   AO -.->|same bundle| PA
   AS -.-> pi
   PX -.->|spawn, Claude payload| BIN
@@ -95,310 +92,451 @@ flowchart LR
 ### Hooks stay in one dialect
 
 Every hook in `bin/` speaks Claude's protocol, and that stays the only protocol they
-speak. Codex's protocol is nearly the same: the same stdin fields (`session_id`, `cwd`,
-`hook_event_name`, `tool_name`, `tool_input.command`), `Bash` as the shell tool's name,
-exit 2 with stderr to block, and concurrent launch of matching hooks. Where the two
-differ, a single shim absorbs the difference: `agent-hook codex <script>` runs the script
-and rewrites its output. Teaching each script a second dialect would spread one
-translation across a dozen files.
+speak.
+A single shim, `agent-hook codex <script>`, absorbs the differences.
+Teaching each script a second dialect would spread one translation
+across every hook.
 
-The divergences the shim has to cover:
+The shim is needed rather than a convenience.
+Codex rejects a hook's whole output if it contains a field Codex doesn't know
+([source](https://github.com/openai/codex/blob/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856/codex-rs/hooks/src/schema.rs#L452-L466)).
+Without the shim, the JSON `claude-stop` prints today marks the hook failed,
+and the turn ends with nothing checked, committed, or reported (_ran_).
 
-| Event | Claude emits | Codex wants |
-|---|---|---|
-| `PostToolUse` | `hookSpecificOutput.updatedToolOutput` (redaction) | `decision: "block"` with the replacement as `reason` |
-| `PreToolUse` allow | `permissionDecision: "allow"` | Not accepted without `updatedInput`, so allow hooks move to `PermissionRequest` with `decision.behavior: "allow"` |
-| `Stop` | Empty stdout to allow | "JSON required on exit 0" per the docs (unverified) |
-| `Stop` payload | `prompt_id`, `background_tasks`, `session_crons` | `turn_id`, and neither list |
+| Where | Claude's dialect | Codex's dialect | Evidence |
+|---|---|---|---|
+| Turn payload | `prompt_id` | `turn_id`, the same value on every stop within a turn, continuations included | ran |
+| `Stop`, block | `hookSpecificOutput.additionalContext` | `decision: "block"` with the text as `reason` | ran |
+| `Stop`, allow | Empty stdout | Empty stdout works, though the [hooks page](https://learn.chatgpt.com/docs/hooks) says JSON is required | ran |
+| `Stop` payload | `background_tasks`, `session_crons` | Neither | ran |
+| `PreToolUse`, allow | `permissionDecision: "allow"` | Marks the hook failed and runs the command anyway, unless it comes with `updatedInput` | ran |
+| `PostToolUse`, redact | `updatedToolOutput` | `decision: "block"` with the replacement as `reason`: the model sees only the masked text | ran |
+| `PreToolUse`, edits | `tool_input.file_path` per file | `apply_patch`, with one patch over several files in `tool_input.command` | ran |
+| Hook text | No limit we have met | About 2,500 tokens, then a preview and a file path. `additionalContextLimit: 0` lifts it for context, but nothing lifts it for a `Stop` reason | source |
 
-A wrapper also keeps the Codex hook *definitions* stable. Codex trusts each hook by a
-hash of its definition, and re-asks through `/hooks` when the hash changes. Definitions
-of the form `agent-hook codex claude-uv-check` change only when the set of hooks changes,
-not when a script's body does.
+So the shim copies `turn_id` to `prompt_id` on the way in,
+splits an `apply_patch` call into one `Edit` or `Write` payload per file,
+and rewrites the output on the way out.
+
+It also exports `AGENT_HARNESS=codex`.
+A few hooks are right about _when_ to speak but wrong about _what_ to say on Codex,
+and those read the variable:
+
+- `claude-git-status` and `claude-stop-land` describe waiting on checks in the
+  background, which Codex can't do ([Landing](#landing-from-codex)).
+- `claude-stop-plan-artifact` asks for an Artifact publish.
+  Codex has no Artifact tool, so there the check exits silently.
+- `claude-sleep-poll-check` explains Claude's background tasks.
+
+Codex trusts each hook by a hash of its definition,
+and skips an untrusted one until it's approved through `/hooks`.
+Definitions of the form `agent-hook codex claude-uv-check` change only when
+the set of hooks changes, not when a script's body does.
+The generator doesn't write the trust hashes itself, since that review is Codex's guard.
+It prints a reminder to run `/hooks` when the definitions changed.
 
 ### Which harnesses each piece reaches
 
-Not everything in `claude/` applies off Claude. A hook declares the harnesses it supports
-with a marker comment line, following the `# CLAUDE_HOOK_SELFTEST` convention:
+Not everything in `claude/` applies off Claude.
+A hook declares the harnesses it supports with a marker comment line,
+following the `# CLAUDE_HOOK_SELFTEST` convention:
 
 ```bash
 # AGENT_HARNESSES: claude codex
 ```
 
-The generator reads `settings.json` for *when* a hook fires and the marker for *where*,
-so there's no separate list to drift. A skill carries the same fact in Agent Skills
-`metadata` (`harnesses: claude`), and the linker skips it for `~/.agents/skills`. Missing
-the marker means Claude only, so a new hook never reaches Codex by accident.
+The generator reads `settings.json` for _when_ a hook fires and the marker for _where_,
+so there's no separate list to drift.
+A skill carries the same fact in Agent Skills `metadata` (`harnesses: claude`),
+and the linker skips it for `~/.agents/skills`.
+A hook without the marker is Claude only, so a new hook never reaches Codex by accident.
+
+## Landing from Codex
+
+On Claude, work reaches GitHub through one sequence:
+the stop checks ask for a commit, then for `git land`, then for the report.
+[Letting Claude commit and push](letting-claude-commit-and-push.md) has the reasoning.
+The scripts are plain git and `gh`, so Codex can run them,
+but its sandbox stops nearly every step by default.
+
+With `workspace-write`, `.git` is read-only, a linked worktree's git directory included.
+The network is off, and nothing outside the workspace and `/tmp` is writable.
+Each blocked step has a way through:
+
+| Step | In the sandbox | How it gets through | Evidence |
+|---|---|---|---|
+| Pre-commit in `claude-stop-precommit` | Not affected | Hooks run outside the sandbox | ran |
+| `git commit` | Fails: `.git` is read-only | The model requests escalation, and the `PermissionRequest` hook approves it from `allow` | ran |
+| Write the PR draft | Fails: `~/.local/state/git-land` is read-only | Add the directory to `writable_roots` | failure ran |
+| `git land` | Would fail: no network, and uv can't write its cache | Escalation, approved from `allow` | same path as the commit |
+| `git land --workflows` | Same | Escalation. It's under `ask`, so the hook stays silent and Codex asks Josh | ran |
+| `git push`, `gh pr create` | Never reached | `deny`, on `PreToolUse` | planned |
+| `claude-wait-checks` | Would fail: no network | Escalation, then the model polls it within the turn | planned |
+
+The sandbox is what makes `ask` work.
+`PermissionRequest` fires only when Codex would ask for approval,
+and with the sandbox off it never needs to.
+`git land --workflows` would then run without anyone approving it.
+Because the network is off, everything that publishes has to request escalation,
+and that request is where `allow` and `ask` apply.
+
+Three limits follow:
+
+- **`codex exec` can't land.**
+  It forces `approval: never` whatever the config says (_ran_),
+  so an escalation is refused rather than asked about.
+  Unattended Codex runs need a different answer, which is out of scope here.
+- **Automatic review can't stand in for Josh.**
+  With `approvals_reviewer = "auto_review"`,
+  a request the hook stays silent on goes to a model (_source_).
+  The setting stays `user`.
+  If it's ever changed, the hook has to refuse `ask` matches instead of staying silent.
+- **Waiting on checks holds the turn open.**
+  On Claude, `claude-wait-checks` runs in the background and its exit wakes the session.
+  I found nothing in Codex's source that starts a turn when a background terminal exits.
+  On Codex the instruction is to run it in the foreground and poll it to its deadline.
+  `codex queue --resume` can wake a thread,
+  but it relies on the shared daemon, which [this plan turns off](#the-shared-daemon).
 
 ## Codex parity map
 
-The implementation target. Parity is **full** where Codex behaves the same, **partial**
-where the behavior is close with a named difference, and **gap** where Codex has no
-mechanism.
+Parity is **full** where Codex behaves the same,
+**partial** where the behavior is close with a named difference,
+and **gap** where Codex has no mechanism.
 
 ### Instructions and rules
 
 | Claude | Codex | Parity |
 |---|---|---|
-| `~/.claude/CLAUDE.md` | Bundle at `~/.codex/AGENTS.override.md`: `CLAUDE.md`, then path-less rules, then exe.dev's `AGENTS.md` when present (the override hides it otherwise) | Full |
-| Path-less rules | In the bundle | Full |
-| Path-scoped rules | A hook loads a rule the first time a matching path appears in a `Bash` or `apply_patch` call, through `additionalContext`, once per `session_id` (lazy, one of the options in [D2](#open-decisions)) | Partial: path extraction from shell is best-effort |
-| Repo `CLAUDE.md` | `project_doc_fallback_filenames = ["CLAUDE.md"]`, `project_doc_max_bytes` raised (this repo's is close to the 32 KiB default) | Full |
-| Subdirectory `CLAUDE.md`, lazy | Codex reads every file from the repo root down to the working directory, eagerly | Partial |
+| `~/.claude/CLAUDE.md` and path-less rules | Bundle at `~/.codex/AGENTS.override.md`, followed by exe.dev's `AGENTS.md`, which the override would otherwise hide. The bundle is about 111 KB and arrives whole (_ran_) | Full |
+| Global path-scoped rules | A hook adds a rule the first time a matching path appears in a `Bash` or `apply_patch` call, once per `session_id` ([decision 2](#decisions)) | Partial |
+| A repo's `.claude/rules/` | The same hook, with the repo's directory as a second root. Path-less ones load at `SessionStart` | Partial |
+| Repo `CLAUDE.md` | `project_doc_fallback_filenames = ["CLAUDE.md"]`, with `project_doc_max_bytes` raised past its 32 KiB default for the larger ones | Full |
+| Subdirectory `CLAUDE.md`, lazy | Codex reads every file from the repo root down to the working directory, at the start | Partial |
 
-The bundle is Claude-flavored in places: it names `claude/rules/`, Artifacts, and the
-plan-artifact Stop check. That's acceptable at first. If a line turns out to mislead
-Codex, the fix is a harness marker on the text, not a second copy of the file.
+A repo's own rules matter more than they look.
+This repo's hook, self-test, `bin/`, and work-session guidance is in `.claude/rules/`,
+so a Codex session that reads only `CLAUDE.md` misses the conventions
+for the files it's most likely to edit here.
+
+Lazy loading is weaker on Codex than on Claude in one way.
+Claude loads a rule when the Read tool opens a matching file, before any edit.
+Codex has no Read tool: it reads through the shell,
+where finding the path is a guess from the command's text.
+A path in an `apply_patch` call is exact, but by then the edit is written.
+When a patch touches a file whose rule hasn't loaded,
+the hook therefore blocks that first patch with the rule as the reason,
+and the model writes it again knowing the rule.
+
+The bundle is Claude-flavored in places: it names `~/.claude/rules/`,
+the Read and Edit tools, and permission prompts Codex doesn't have.
+That's acceptable at first.
+If a line turns out to mislead Codex, the fix is a harness marker on the text,
+not a second copy of the file.
 
 ### Skills
 
 | Claude | Codex | Parity |
 |---|---|---|
-| `~/.claude/skills/*` | Linked into `~/.agents/skills/`, or `~/.codex/skills/` ([D3](#open-decisions)) | Full for the format |
-| Skills that drive Claude-only tools (Agent, AskUserQuestion, Artifact, transcripts) | Marked `harnesses: claude` and not linked: `hook-creator`, `review-claude-config`, `harvest-sessions`, `skill-creator` (the last also collides with Codex's bundled skill of the same name) | Gap, by choice |
+| `~/.claude/skills/*` | Linked into `~/.agents/skills/` ([decision 3](#decisions)), and listed in the prompt (_ran_) | Full |
+| Skills about Claude Code itself | Marked `harnesses: claude` and not linked: `harvest-sessions`, `hook-creator`, `plan-page`, `review-claude-config`, and `skill-creator` | Gap, by choice |
 | `/skill-name` | `$skill-name` | Full |
+
+`skill-creator` also collides with the skill of that name Codex ships:
+linking it puts both in the prompt (_ran_).
 
 ### Hooks
 
 | Claude registration | Codex | Parity |
 |---|---|---|
-| `SessionStart` `startup\|clear\|compact`: just-list, pre-commit-reminder, python-version, gh-status | `SessionStart` matcher on `source`, same values; plain stdout becomes context | Full |
-| `SessionStart` (all): git-status | Same | Full |
-| `PreToolUse Bash`: uv, tmpdir, git-dash-c, http-server-bind, rm-scope | Same, through the shim | Full (unverified end-to-end) |
-| `PreToolUse Bash`: gh-api-check, awk-check (auto-approve) | Block half on `PreToolUse`, allow half on `PermissionRequest` | Full, if `PermissionRequest` fires where Claude would prompt |
-| `PreToolUse Bash`: shell-comment-check | Not registered: it works around Claude's permission matcher, which Codex doesn't have | Not applicable |
-| `PreToolUse Bash`: sleep-poll-check | Codex backgrounds commands differently, so the advice in the message is wrong there. Needs a Codex-specific message or nothing | Gap |
-| `Stop`: `claude-stop` (precommit, finish nudge, plan-artifact) | `Stop` with `decision: "block"` and `reason`, which Codex turns into a continuation prompt | Partial: no `background_tasks`, so "paused" can't be told from "finished" |
-| `UserPromptSubmit`, `PostToolUse`, `SessionEnd`: tab-status | Same events. `SessionEnd` has a 1s default timeout (3s max) | Full |
-| `PreToolUse AskUserQuestion\|ExitPlanMode`, `Notification`: tab-status waiting | `PermissionRequest` covers approvals; Codex's question tool name is still to find | Partial |
-| `Notification`: claude-sound | `notify` program in `config.toml` | Partial |
-| `PostToolUse`: redact-secrets | Through the shim (block with the redacted text) | Partial: the result is replaced rather than edited, so it's marked as a hook block |
+| `SessionStart`: just-list, pre-commit-reminder, python-version, gh-status, git-status | Same event. The `source` values are Claude's plus `fork`, and plain stdout becomes context. Set `additionalContextLimit: 0` | Full |
+| `PreToolUse Bash` guards: uv, tmpdir, git-dash-c, aws-option-order, http-server-bind, rm-scope, git-commit | Same, through the shim. An unmodified exit-2 guard blocks and its message reaches the model (_ran_) | Full |
+| gh-api-check | Refusals on `PreToolUse`, approvals on `PermissionRequest`, since `gh` needs the network | Full |
+| awk-check, git-other-repo-check | Not registered: they only approve reads, and the sandbox runs those without asking | Not applicable |
+| shell-comment-check, avoid-approval-prompts | Not registered: they work around Claude's permission matcher | Not applicable |
+| sleep-poll-check | Same, with its message chosen by `AGENT_HARNESS` | Full |
+| `UserPromptSubmit`: prompt-snapshot | Same, given `prompt_id` by the shim (_ran_) | Full |
+| `Stop`: `claude-stop` (question gate, pre-commit, finishing pass, plan page, commit, land, and report) | Same, through the shim. The finishing pass, commit, and report ran in order (_ran_) | Partial, below |
+| tab-status | `UserPromptSubmit`, `PostToolUse`, `Stop`, and `SessionEnd` as on Claude. Waiting comes from `PermissionRequest` and from `PreToolUse` on `request_user_input`. `Interrupt` can reset the tab after Esc | Full |
+| `Notification`: claude-sound | `PermissionRequest` for approvals. The stop sound comes from `claude-stop` | Full |
+| `PostToolUse`: redact-secrets | Through the shim. The masked text replaces the whole result, and the UI shows it as a hook block (_ran_) | Partial |
+| plan-page-check, plan-page-published | The edit half works on split patches. The publish half has no Artifact tool to watch | Partial |
+
+`claude-stop` falls short of parity in two ways:
+
+- The payload doesn't list background work.
+  A pause therefore reads as a finish,
+  and the checks can run while a subagent is still editing.
+- The question gate calls `claude -p`, so it needs Claude Code logged in on the machine.
+  When the call fails, the reply counts as not a question and the checks run,
+  as they do on Claude.
 
 ### Permissions
 
+One hook, `agent-permission-check`, reads `permissions` from `settings.json`,
+so the lists stay declared once.
+
 | Claude | Codex | Parity |
 |---|---|---|
-| `deny` `Bash(...)` patterns | One `agent-permission-check` hook reading `permissions.deny` from `settings.json` on `PreToolUse`, so the list is declared once | Full, if its matching follows Claude's on compound commands |
-| `deny` `Edit(**/.env*)`, `Edit(**/uv.lock)` | Same hook on `apply_patch`, with paths taken from the patch headers | Full |
-| `deny` `Read(**/.env*)` | `Bash(*.env*)` already covers shell reads, and Codex reads only through the shell | Full |
-| `allow` (169 patterns) | Same hook on `PermissionRequest`, approving what `allow` matches | Full, if `PermissionRequest` covers every prompt |
-| `defaultMode: auto` | `approvals_reviewer` / auto-review exists. Behavior differs and needs a trial | Partial |
-| No sandbox | `sandbox_mode = "workspace-write"` today ([D4](#open-decisions)) | Different by design |
+| `deny` on `Bash` | `PreToolUse`, matched against every segment of a compound command | Full |
+| `deny` on `Edit` (`.env`, `uv.lock`) | The same hook on `apply_patch`, with paths from the patch | Full |
+| `deny` on `Read` | The `Bash(*.env*)` and `Bash(*.aws/credentials*)` entries cover shell reads, and Codex reads files through the shell | Full |
+| `allow` | `PermissionRequest`, approving only when every segment matches. It matters for what leaves the sandbox: git writes, `gh`, `aws`, `kubectl`, and `uv sync` | Full |
+| `ask` | The same hook stays silent, so Codex asks Josh. A match that never leaves the sandbox runs without asking | Partial |
+| `defaultMode: auto` | None used. `approvals_reviewer` stays `user`, so an unlisted escalation asks Josh | Gap, by choice |
+| No sandbox | `workspace-write`, with `~/.cache/uv` and `~/.local/state/git-land` as extra `writable_roots` ([decision 4](#decisions)) | Different by design |
 
-This replaces the hand-written `.rules` file on `origin/codex`, which restated part of
-the deny list in a second notation.
+The hook has to follow Claude's matching rules,
+which `claude/rules/claude-permissions.md` describes:
+deny, then ask, then allow; wrappers such as `timeout` are stripped;
+and a leading environment assignment hides a command from `allow` but not from `deny`.
+Its self-test takes its cases from that rule.
+
+An approval is worth more on Codex than it looks, because it runs the command
+with no sandbox.
+That's the exposure those entries already have on Claude,
+so the lists don't need a second review, but the matcher has to be strict:
+a compound command with one unmatched segment gets no approval.
 
 ### Everything else
 
 | Claude | Codex | Parity |
 |---|---|---|
-| `CLAUDE_CODE_SHELL_PREFIX` → `claude-shell` memory cap | No per-command wrapper found. Running Codex itself inside the slice would cap the agent too, which is the thing the slice exists to avoid | Gap, to probe |
-| `statusLine` command | Built-in only | Gap |
+| `claude-shell` memory cap | A `PreToolUse` hook can rewrite each command to run under `claude-shell`, which puts it in `claude-work.slice` (_ran_, sandbox off). Inside the sandbox `systemd-run` can't reach the user bus and the command fails (_ran_) | Gap for sandboxed commands |
+| `statusLine` command | `tui.status_line` picks from built-in items, so no CI or land state | Gap |
 | Output styles, `harry` alias | `codex -c developer_instructions=...` per run | Full |
-| `env` | `shell_environment_policy.set` for the variables that apply | Full |
+| Telemetry off | `analytics.enabled = false` and `feedback.enabled = false`. I found no `DO_NOT_TRACK` in the source, so the export in `commonrc-pre` doesn't cover Codex | Full |
 | `effortLevel`, `model` | `model_reasoning_effort`, `model` (Codex's own models) | Not shared |
-| `autoMemoryEnabled: false` | `memories` feature is already off | Full |
-| `rust-analyzer-lsp` plugin | None | Gap |
+| `autoMemoryEnabled: false` | The `memories` feature is off by default | Full |
+
+The memory cap is the gap with a consequence:
+an uncapped runaway command can make the whole VM unreachable.
+Running all of Codex in a capped scope of its own covers it at a cost,
+since the kernel may then kill Codex rather than the command.
+Phase 7 tries that against a wrapper that caps each command without systemd.
+
+### The shared daemon
+
+Codex's terminal UI now starts one background server
+and runs every session inside it, by default (_source_).
+Hooks take their environment from the process hosting the session
+([source](https://github.com/openai/codex/blob/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856/codex-rs/hooks/src/registry.rs#L83)),
+so they would see the variables of whichever pane started the server first.
+`claude-tab-status` finds its tab from the zellij variables,
+so every session would mark that one tab.
+`link-codex` therefore sets `features.daemon_auto_start = false`.
 
 ## pi
 
-pi could get two things for free: it reads `~/.agents/skills`, so linking skills there
-([D3](#open-decisions)) reaches it, and the same instruction bundle linked to `~/.pi/agent/AGENTS.md` would give
-it global instructions. Everything past those two goes through extensions, and the
-extension system is where the risk is.
+pi could get three things without an extension:
+
+- Skills, since it reads `~/.agents/skills`.
+- Global instructions, from the same bundle at `~/.pi/agent/AGENTS.md`.
+- The memory cap, through `shellPath`.
+  pi runs `<shellPath> -c <command>`, so a small script that hands
+  the command to `claude-shell` would put it in the slice. pi has no sandbox in the way.
+
+Everything past those goes through extensions, and that's where the risk is.
 
 ### Why extensions are the hard part
 
-Claude and Codex run a hook as a subprocess behind a small, stable protocol: JSON in,
-exit code and JSON out. pi has no such boundary. An extension is TypeScript loaded into
-the pi process that subscribes to lifecycle events (`tool_call`, `tool_result`,
-`before_agent_start`, `agent_before_settle`, `session_start`) and returns typed results.
+Claude and Codex run a hook as a subprocess behind a small protocol:
+JSON in, exit code and JSON out.
+pi has no such boundary.
+An extension is TypeScript loaded into the pi process
+that subscribes to lifecycle events and returns typed results.
 That difference has consequences:
 
-1. A second implementation of the hook protocol. For pi to run `bin/` hooks, an
-   extension has to reproduce Claude's semantics: matchers, groups launched together,
-   exit 2 versus JSON decisions, timeouts, the `SessionStart` context. That's code
-   maintained alongside Claude's own implementation and able to drift from it, in a
-   language nothing else here uses.
-2. The contract is a moving TypeScript API. The reference is `extensions/types.ts` on
-   pi's `main` branch, and pi is at 1.x, moving fast. exe.dev installs pi into
-   `~/.local/pi`, outside mise, so there's no lockfile or cooldown in front of its
-   upgrades, and an upgrade can break the extension without warning.
-3. Failures close everything. A `tool_call` handler that throws blocks the tool. That
-   suits a deny check, but one bug in the adapter blocks every `bash` call, the same blast
-   radius as a broken `claude-shell`.
-4. Nothing to fall through to. pi never prompts. The allow hooks' contract ("emit
-   nothing and the normal prompt decides") has no prompt here, so falling through means
-   running. Allow patterns mean nothing, and the deny list becomes the whole policy.
-5. Parallel tool calls. One assistant message can start several tool calls at once,
+1. A second implementation of the hook protocol.
+   For pi to run `bin/` hooks, an extension has to reproduce Claude's semantics:
+   matchers, groups launched together, exit 2 versus JSON decisions, and timeouts.
+   That's code that can drift from Claude's, in a language nothing else here uses.
+2. The contract is a moving TypeScript API.
+   pi released five minor versions between 2026-10-01 and 2026-11-02,
+   and 1.5.0 has a breaking change to how tool arguments are validated.
+3. Failures close everything.
+   A `tool_call` handler that throws blocks the tool.
+   One bug in the adapter would block every `bash` call.
+4. Nothing to fall through to.
+   pi never prompts, so a hook that stays silent means the command runs.
+   `allow` and `ask` mean nothing, and `git land --workflows` has nobody to approve it.
+   The deny list becomes the whole policy, and `ask` entries would have to join it.
+5. Parallel tool calls.
+   One assistant message can start several tool calls at once,
    so a hook can't assume it sees calls in order.
-6. It sits beside exe.dev's own extension. `~/.pi/agent/extensions/exe-dev` already
-   hooks the provider path. Load order decides which handler sees an event first.
+6. It runs beside exe.dev's own extension,
+   and load order decides which handler sees an event first.
 
-Unlike Codex, extensions can reach behavior hooks can't: `tool_result` can redact a
-result in place, path-scoped rules can be appended to a `read` result, and
-`agent_before_settle` can request a continuation, so `claude-stop`'s block-and-retry maps
-cleanly. pi's ceiling on parity is higher than Codex's. Getting there costs more.
+Extensions can also reach behavior Codex's hooks can't.
+`tool_result` can redact a result in place and add a rule to a `read` result,
+and `agent_before_settle` can request a continuation,
+so `claude-stop`'s block-and-retry has an equivalent.
+pi's ceiling on parity is higher than Codex's, and getting there costs more.
 
 ### The shape it would take
 
-If pi is built later, it should keep the TypeScript as thin as possible, with every
-decision still living in `bin/`:
+If pi is built later, the TypeScript stays as thin as possible,
+with every decision still in `bin/`:
 
-- One extension, `agent-hooks.ts`, reading a generated hook table (the same generator
-  as Codex, with a pi target) and spawning each script with a Claude-shaped payload.
-  `bash` becomes `Bash`, and `edit`/`write` become `Edit`/`Write`.
-- Its own handling: exit 2 or `deny` becomes a block, `SessionStart` stdout becomes a
-  message, `Stop` blocks become an `agent_before_settle` continuation, and
-  `updatedToolOutput` becomes a `tool_result` replacement.
-- `claude-shell` reached by overriding the `bash` tool with a `spawnHook` (pi ships an
-  example, `bash-spawn-hook.ts`), since `shellCommandPrefix` can't wrap.
-- A self-test driven through pi's RPC or SDK mode, typechecked against the installed
-  version, so an upgrade that breaks the API fails a check instead of a session.
-
-## Prior art
-
-Several tools already generate per-harness config from one source. The question for
-each: does it handle the hard parts (hooks, permissions, path-scoped rules, user-level
-config), or only instructions and skills?
-
-| Tool | Harnesses relevant here | What it syncs | Model | Activity |
-|---|---|---|---|---|
-| [rulesync](https://github.com/dyoshikawa/rulesync) | Claude Code, Codex, pi, and many more | Rules, ignore, MCP, commands, subagents, skills, hooks, permissions; project and global | Generate from `.rulesync/` | ~1.5k stars, v41.0.0 on 2026-10-24 |
-| [ruler](https://github.com/intellectronica/ruler) | Claude Code, Codex, pi, and about 30 more | Instructions (concatenated, with source markers), MCP, skills and subagents (experimental); global mode | Generate from `.ruler/` | ~3k stars, describes itself as a beta |
-| [amtiYo/agents](https://github.com/amtiYo/agents) | Claude Code, Codex, others | Instructions, skills, MCP | Generate from `.agents/`, `CLAUDE.md` as an `@AGENTS.md` wrapper | ~100 stars |
-| [ai-config-sync-manager](https://github.com/slash9494/ai-config-sync-manager) | Claude Code, Codex | Instructions, skills, agents, MCP, hooks, permissions (per its description) | Bidirectional sync | ~45 stars |
-| [ktjn/agent-sync](https://github.com/ktjn/agent-sync) | Claude Code, Codex, pi, others | Global instructions and skills | Symlinks from one master, a PEP 723 `uv` script | No stars or releases |
-
-Only rulesync claims the hard parts for all three harnesses. ruler, amtiYo/agents, and
-ktjn/agent-sync stop at instructions and skills, which are the easy third of this plan.
-ai-config-sync-manager syncs both ways, which gives each harness's files equal standing as
-a source, and conflicts follow from that. This plan avoids that by having one source.
-
-### rulesync, read from its source
-
-I read the v41.0.0 source for the Codex and pi targets (`src/features/hooks/`,
-`src/features/permissions/`, `src/features/rules/`). What it does with each hard part:
-
-- Hook registrations, Codex. Event names are mapped from rulesync's own camelCase names,
-  and handlers Codex would refuse to load are dropped with a warning (a bad `timeout`
-  type stops the whole file from loading). It writes the registrations only. A hook's
-  output is passed through unchanged, so the `PostToolUse` and allow differences in
-  [Hooks stay in one dialect](#hooks-stay-in-one-dialect) are left to the hook.
-- Hook registrations, pi. It generates a TypeScript extension that subscribes to pi's
-  events and runs each command with `promisify(exec)(command)`. The command gets _no_
-  stdin payload, any non-zero exit on `tool_call` blocks, and JSON output is ignored. The
-  matcher is a regex against pi's lowercase tool names (`bash`). Every hook in `bin/`
-  reads `tool_input.command` from stdin, so none of them would see the command they
-  check.
-- Stop on pi. `agent_before_settle` continues on exit 2, at most once per run, with the
-  guard reset on `agent_settled`. Any other failure lets the agent stop. This is the
-  part worth copying if pi is built.
-- Permissions, Codex. Filesystem categories become a Codex permission profile in
-  `config.toml`, and bash rules go to `.codex/rules/rulesync.rules`. Its comments say
-  Codex now prefers permission profiles (`base_permission_profile`) over `sandbox_mode`,
-  which `~/.codex/config.toml` still sets. Not verified here, but the binary does carry
-  `permission_profile` keys.
-- Permissions, pi. Only `defaultTools`, the set of built-in tools enabled at startup. Its
-  comment: "Pi exposes no allow/ask/deny rule surface, so no canonical permission
-  category maps onto it."
-- Path-scoped rules, Codex. A rule scoped by globs is folded into the root `AGENTS.md`,
-  always loaded, unless it opts into being written as a nested `<dir>/AGENTS.md`. That's
-  eager loading with no filtering by repo, a cruder version of D2's eager option.
-
-Adopting it would mean moving the source of truth into `.rulesync/`, in rulesync's own
-format, and generating `~/.claude` from it as well, so Claude becomes one more
-projection. It would also add an npm dependency with 41 major versions in 16 months and
-three releases in the three days before 2026-10-24, under a 30-day cooldown for each
-major. What it would buy, beyond the instructions and skills this plan gets cheaply, is
-its pi extension and its Codex permission-profile translation. Neither passes our hooks
-the payload they read. That's [D5](#open-decisions).
+- One extension, `agent-hooks.ts`, reads a generated hook table
+  (the same generator, with a pi target)
+  and spawns each script with a Claude-shaped payload.
+  `bash` becomes `Bash`, and `edit` and `write` become `Edit` and `Write`.
+- It handles the results: exit 2 or `deny` becomes a block,
+  `SessionStart` stdout becomes a message,
+  a `Stop` block becomes an `agent_before_settle` continuation,
+  and `updatedToolOutput` becomes a `tool_result` replacement.
+- A self-test driven through pi's RPC mode, typechecked against the installed version,
+  so an upgrade that breaks the API fails a check instead of a session.
 
 ## Implementation phases (Codex)
 
-Each phase leaves Codex working and is checked on its own before the next starts.
-`codex debug prompt-input` is the probe for anything that lands in the prompt. Hooks
-need a real session: `codex exec` with a hook that dumps its stdin.
+Each phase leaves Codex working and is checked before the next starts.
+Two probes cover most of it.
+`codex debug prompt-input` renders the prompt without a model call,
+and a mock Responses API server drives real hooks and approvals without an account.
+Approvals need `codex app-server` rather than `codex exec`,
+which never asks for one.
 
-1. Clean up the existing state. `~/.codex/hooks.json` calls `agent-session-start`,
-   which exists only on `origin/codex`, so every Codex session today runs a broken
-   `SessionStart` hook. `~/.codex/skills` holds links into the main clone, which would
-   duplicate everything if skills move to `~/.agents/skills`. Replace both.
-2. Instructions and skills. Add `bin/link-codex`, called from `install.sh` beside
-   `link-claude` and guarded on `codex` being installed. It generates the bundle, links
-   skills into the D3 location (honoring `harnesses`), and sets `project_doc_*` in
-   `config.toml` through the TOML-aware helper from `origin/codex`
-   (`link-codex-config`), which edits only the keys it owns. Check: `prompt-input` shows
-   the rules, exe.dev's text, and a repo's `CLAUDE.md`.
-3. The hook shim and context hooks. `agent-hook`, the `AGENT_HARNESSES` marker,
-   `hooks.json` generated from `settings.json`, and a self-test for the shim. Start with
-   `SessionStart` and the `PreToolUse` guards. Check, in one real session: the payload
-   shape, the exit-2 block, whether hooks fire under `codex exec`, and the trust prompt.
-4. Permissions. `agent-permission-check` on `PreToolUse` (deny) and
-   `PermissionRequest` (allow), plus moving gh-api-check and awk-check onto the shim.
-   Check: a denied command, an allowed command that would otherwise prompt, and a
-   compound command.
-5. Stop, tab status, notify, redaction. Probe the `Stop` empty-stdout rule first,
-   since `claude-stop` relies on empty output meaning "allow".
-6. Path-scoped rules. Built after the shim, because it's a hook.
-7. Probe the remaining gaps. A Codex command wrapper for the memory cap, and the
-   name of Codex's question tool.
+1. **Instructions, skills, and settings.**
+   Add `bin/link-codex`, called from `install.sh` beside `link-claude`
+   and guarded on `codex` being installed.
+   It generates the bundle, links the skills that aren't marked `harnesses: claude`,
+   and sets the `config.toml` keys this plan names.
+   The TOML-aware helper on `origin/codex` (`link-codex-config`) edits only the keys
+   it owns, and is worth carrying over.
+   `link-codex` also removes what earlier experiments on that branch left behind:
+   a `hooks.json` calling `agent-session-start`, and links in `~/.codex/skills`.
+   Check: `prompt-input` shows the rules, exe.dev's text, the skills,
+   and a repo's `CLAUDE.md`.
+2. **The shim and the guards.**
+   `agent-hook`, the `AGENT_HARNESSES` marker, and `hooks.json` generated from
+   `settings.json`, starting with `SessionStart` and the `PreToolUse` guards.
+   The mock server becomes the shim's self-test, so a Codex upgrade that changes the
+   protocol fails a check.
+   Check: an exit-2 block, a split patch, and the trust prompt.
+3. **Permissions.**
+   `agent-permission-check`, for `deny` on `PreToolUse`
+   and `allow` and `ask` on `PermissionRequest`.
+   This comes before the stop sequence, because until `allow` works
+   every commit asks Josh.
+   Check: a denied push, an approved escalated commit from a linked worktree,
+   `git land --workflows` reaching Josh, and a compound command with one unlisted segment.
+4. **The stop sequence and landing.**
+   `claude-prompt-snapshot` and `claude-stop` through the shim, with the
+   `AGENT_HARNESS` wording for waiting on checks and the plan page skipped.
+   Check: one real branch taken from an edit to a draft PR with green checks.
+5. **Tab status, sounds, and redaction.**
+   Check: two Codex sessions in two tabs each mark their own.
+6. **Path-scoped rules**, global and per repo.
+   Check: a patch to a file under `bin/` is held once for its rules, then goes through.
+7. **The memory cap for sandboxed commands.**
 
-## Open decisions
+Phases 1 to 3 can be built and checked against the mock server.
+Phase 4's check needs a Codex login, which is Josh's to do (`codex login`).
 
-None of these are decided. The rest of the plan is written against the first option of
-each where it has to pick one, so that it reads concretely, and changes where a decision
-goes the other way.
+## Decisions
 
-- D1. Where the shared source lives.
-  - Keep `claude/` and add projections. The hook protocol, the rule format, and the
-    skills are Claude's to begin with, so nothing gets renamed. The cost is a directory
-    named `claude` feeding three harnesses.
-  - Move the shared parts to `agents/`. The name matches the job. The cost is touching
-    `link-claude`, `CLAUDE.md`, rule-curator, skill-creator, and every doc that names
-    the path, with no change to how the config works.
-- D2. Path-scoped rules on Codex: lazy or eager.
-  - Lazy: load a rule on the first matching path, as Claude does. This is the parity
-    option. It needs per-session state and a best-effort path extractor for shell
-    commands.
-  - Eager: at `SessionStart`, load every rule whose `paths:` matches a file `git ls-files`
-    lists. One script, no state, derived from the same frontmatter. It costs context: a
-    Python repo carries `python`, `pyproject`, `pre-commit`, `github-actions`, and more
-    from the first turn.
-  - Either way the rules reach Codex as hook `additionalContext`, which Codex caps per
-    handler at about 2,500 tokens by default. Past the cap the model gets a head-and-tail
-    preview and the path of a file holding the full text, so the middle of a rule is read
-    only if the model chooses to read it. `python.md` alone is about 5,000 tokens. On
-    Codex 0.163.0, a `SessionStart` hook returning it lost the middle half under the
-    default and arrived whole with `additionalContextLimit = 12000` on the handler. The
-    handler therefore sets `additionalContextLimit`, and the hook caps its own output
-    below it, since the limit applies per handler and nothing caps the total. Static
-    instruction files have no such cap: the 77 KB `AGENTS.override.md` arrives whole.
-- D3. Skills in `~/.agents/skills` or `~/.codex/skills`.
-  - `~/.agents/skills` is the Agent Skills standard location, and pi reads it too, so pi
-    gets the skills without any pi work. The cost is that a Codex-only step changes pi's
-    behavior. Skills do nothing until invoked, so that change is small.
-  - `~/.codex/skills` keeps the change confined to Codex, and pi gets nothing until pi
-    is planned.
-- D4. Codex's sandbox.
-  - Keep `workspace-write`. Claude runs here with no sandbox under auto mode, so this
-    isn't parity, but it only adds a layer under the hooks and takes nothing away. If
-    permission profiles have replaced `sandbox_mode` (see [rulesync](#rulesync-read-from-its-source)),
-    keeping it means migrating the setting.
-  - Drop it, for parity with Claude, and let the hooks be the only guard.
-- D5. Build the projection here or adopt rulesync.
-  - Build it here: a few scripts in `bin/`, with the hooks unchanged, the shim
-    translating their output, and `claude/` as the source. The cost is maintaining the
-    generator and the shim, and tracking Codex's hook changes ourselves.
-  - Adopt rulesync: someone else tracks Codex and pi's formats, across many harnesses.
-    The cost is moving the source into `.rulesync/`, taking a fast-moving npm dependency,
-    and working around its pi extension, which doesn't pass the hooks their payload.
+1. **`claude/` stays the shared source.**
+   The hook protocol, the rule format, and the skills are Claude's to begin with,
+   so nothing gets renamed.
+   The cost is a directory named `claude` feeding three harnesses.
+   Moving the shared parts to `agents/` would match the name to the job,
+   but it touches every script, skill, and doc that names the path
+   and changes nothing about how the config works.
+2. **Path-scoped rules load lazily.**
+   A rule arrives when a matching path first comes up, as on Claude.
+   The cost is per-session state and a best-effort path extractor for shell commands.
+   The alternative was loading, at session start, every rule that matches a file in
+   `git ls-files`.
+   That needs no state, but a Python repo would carry `python`, `pyproject`,
+   `pre-commit`, `github-actions`, and more from the first turn.
+3. **Skills go in `~/.agents/skills`.**
+   It's the Agent Skills standard location, and pi reads it too.
+   The cost is that a Codex step changes what pi sees.
+   `~/.codex/skills` would have kept the change to Codex.
+4. **Codex keeps its sandbox.**
+   The reason is approvals rather than isolation:
+   with the network off, everything that publishes has to request escalation,
+   which is the only point where `ask` can stop a command.
+   The cost is real.
+   Every commit, land, `gh` call, and dependency download is an escalated command,
+   the model spends a failed call whenever it forgets to ask,
+   and sandboxed commands can't join the memory cap's slice.
+   With the sandbox off, those costs go away,
+   `ask` entries have to become refusals,
+   and Josh runs `git land --workflows` himself.
+5. **The projection is built here.**
+   It's a few scripts in `bin/`, with the hooks unchanged.
+   The cost is tracking Codex's hook protocol ourselves,
+   which the shim's self-test turns into a failing check.
+   [Prior art](#prior-art) covers the tools it was chosen over.
+
+## Open question
+
+**Which installer owns Codex and pi?**
+Both come from the exe.dev image today, outside mise:
+Codex in `/usr/local`, owned by root, and pi in `~/.local/pi`.
+Their versions change when a VM is rebuilt rather than when `install.sh` runs,
+so two boxes can disagree about the protocol the shim targets.
+On this box `codex doctor` already offers a newer release.
+
+- **mise**, which has both in its registry: one version per lockfile, a cooldown,
+  and the same version on a laptop.
+  It shadows the image's copy rather than replacing it,
+  and `check_for_update_on_startup` goes off.
+- **The image**: nothing to maintain,
+  but the shim has to work with whatever version a box has.
+
+mise is my recommendation for Codex, because the shim depends on its version.
+pi can wait until there's something here that depends on it.
+
+## Prior art
+
+Several tools already generate per-harness config from one source.
+The question for each is whether it handles the hard parts
+(hooks, permissions, path-scoped rules, and user-level config),
+or only instructions and skills.
+
+| Tool | What it syncs | Model |
+|---|---|---|
+| [rulesync](https://github.com/dyoshikawa/rulesync) | Rules, ignore, MCP, commands, subagents, skills, hooks, and permissions; project and global | Generate from `.rulesync/` |
+| [ruler](https://github.com/intellectronica/ruler) | Instructions, MCP, skills, and subagents; global mode | Generate from `.ruler/` |
+| [amtiYo/agents](https://github.com/amtiYo/agents) | Instructions, skills, and MCP | Generate from `.agents/` |
+| [ai-config-sync-manager](https://github.com/slash9494/ai-config-sync-manager) | Instructions, skills, agents, MCP, hooks, and permissions, for Claude Code and Codex | Bidirectional sync |
+| [ktjn/agent-sync](https://github.com/ktjn/agent-sync) | Global instructions and skills | Symlinks from one master |
+
+Only rulesync claims the hard parts for all three harnesses.
+ruler, amtiYo/agents, and ktjn/agent-sync stop at instructions and skills,
+which are the easy third of this plan.
+ai-config-sync-manager gives each harness's files equal standing as a source,
+and conflicts follow from that.
+
+In rulesync's v41.0.0 source, the hard parts work like this:
+
+- **Codex hooks.** It writes the registrations and passes a hook's output through
+  unchanged, so our `Stop`, redaction, and approval output would all be rejected.
+- **pi hooks.** It generates an extension that runs each command with _no_ stdin payload
+  and ignores JSON output.
+  Every hook here reads its command from stdin, so none would see what it checks.
+- **pi stop.** It continues on exit 2 at most once per run.
+  That's the part worth copying if pi is built.
+- **pi permissions.** Only the set of tools enabled at startup.
+- **Path-scoped rules on Codex.** Folded into the root `AGENTS.md` and always loaded,
+  unless a rule opts into a nested `AGENTS.md`.
+
+Adopting it would mean moving the source into `.rulesync/`
+and generating `~/.claude` from it too,
+and it would still need the shim.
 
 ## Gaps that remain
 
-- `claude-stop` can't tell "paused on background work" from "finished" on Codex. The
-  payload has no `background_tasks` or `session_crons`.
-- No command status line.
-- No per-command wrapper found for the memory cap.
-- No LSP plugin.
-- Path-scoped rules on Codex depend on finding paths in shell text, which can miss.
+- `claude-stop` can't tell a pause from a finish on Codex,
+  and can run its checks while a subagent is working.
+- Waiting on a PR's checks holds the turn open instead of waking the session.
+- `codex exec` can't commit or land.
+- Sandboxed commands run outside the memory cap until phase 7.
+- No CI or land state in the status line.
+- No plan pages, since Codex has no Artifact tool.
+- An `ask` entry has no effect on a command that never leaves the sandbox.
+- A path-scoped rule can be missed when a file is only read through the shell.
