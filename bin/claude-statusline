@@ -18,6 +18,14 @@ effort=$(echo "$data" | jq -r '.effort.level // empty')
 
 cwd=$(echo "$data" | jq -r '.workspace.current_dir // .cwd // "."')
 
+# The repo's name and web page, from the `origin` remote as Claude Code parses it;
+# absent without one. A clone made through exe.dev's GitHub integration names that
+# proxy as its host, which serves git and the API but no pages.
+repo_name=$(echo "$data" | jq -r '.workspace.repo.name // empty')
+repo_url=$(echo "$data" | jq -r '.workspace.repo // empty
+  | (if .host == "github.int.exe.xyz" then "github.com" else .host end) as $host
+  | "https://\($host)/\(.owner)/\(.name)"')
+
 branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 
 # The branch's open PR, from claude-fetch-pr rather than the payload's `pr`, which
@@ -129,6 +137,9 @@ fi
 # Extra usage is money rather than a quota, so it shows whenever it is enabled.
 if [[ -n "${extra_pct:-}" ]]; then
   status+="${SEP}$(colorize "${extra_pct}" "extra:\$${extra_used}/\$${extra_limit}")"
+fi
+if [[ -n "$repo_name" ]]; then
+  status+="${SEP}$(link "$repo_url" "$repo_name")"
 fi
 # The branch and its open PR as one segment, `branch #123 ✓ deploy`: the
 # branch and number link to the PR, the checks glyph to its checks page, and
